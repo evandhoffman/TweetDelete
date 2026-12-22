@@ -309,14 +309,67 @@ def test_run_execute_non_interactive_stops_on_challenge_and_account_mismatch(
     assert rc_challenge == 1
 
 
+def test_inspect_rejects_filter_flags_without_cutoff(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    archive = _write_sample_archive(tmp_path)
+    with caplog.at_level(logging.ERROR):
+        rc = main(["inspect", str(archive), "--no-retweets"])
+    assert rc == 2
+    assert "Filter flags require --before or --older-than-days" in caplog.text
+
+
+def test_headers_only_archive_warns_and_refuses_unsupported_filters(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    headers_js = tmp_path / "tweet-headers.js"
+    headers_js.write_text(
+        'window.YTD.tweet_headers.part0 = [{"tweet": '
+        '{"tweet_id": "1001", "created_at": "Wed Jan 15 12:00:00 +0000 2020"}}]',
+        encoding="utf-8",
+    )
+
+    with caplog.at_level(logging.WARNING):
+        rc_ok = main(["inspect", str(headers_js), "--before", "2025-01-01"])
+    assert rc_ok == 0
+    assert "tweet-headers.js" in caplog.text
+
+    for bad_flag in (
+        ["--min-likes-to-keep", "5"],
+        ["--min-retweets-to-keep", "2"],
+        ["--no-posts"],
+        ["--no-retweets"],
+    ):
+        caplog.clear()
+        with caplog.at_level(logging.ERROR):
+            rc_bad = main(["run", str(headers_js), "--before", "2025-01-01", *bad_flag])
+        assert rc_bad == 2
+        assert bad_flag[0] in caplog.text
+
+
+def test_status_catches_corrupt_sqlite_database_cleanly(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    corrupt_db = tmp_path / "corrupt.db"
+    corrupt_db.write_bytes(b"not a valid sqlite database file")
+    with caplog.at_level(logging.ERROR):
+        rc = main(["status", "--state-db", str(corrupt_db)])
+    assert rc == 1
+    assert caplog.text
+
+
 def test_run_execute_handles_sigint_cleanly_after_current_tweet(
-    tmp_path: Path,
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     archive = _write_sample_archive(tmp_path)
     state_db = tmp_path / "state.db"
+    logs_at_signal_time: list[int] = []
 
     def trigger_sigint(_tweet: ArchiveTweet) -> None:
+        before = len(caplog.records)
         signal.raise_signal(signal.SIGINT)
+        # Signal handler must not call logger.* synchronously.
+        logs_at_signal_time.append(len(caplog.records) - before)
 
     fake = FakeBrowserDeleter(
         [
@@ -325,21 +378,24 @@ def test_run_execute_handles_sigint_cleanly_after_current_tweet(
         ],
         on_delete=trigger_sigint,
     )
-    rc = main(
-        [
-            "run",
-            str(archive),
-            "--before",
-            "2025-01-01",
-            "--execute",
-            "--delay",
-            "0",
-            "--state-db",
-            str(state_db),
-        ],
-        deleter_factory=lambda _pdir, _uname: fake,
-    )
+    with caplog.at_level(logging.WARNING):
+        rc = main(
+            [
+                "run",
+                str(archive),
+                "--before",
+                "2025-01-01",
+                "--execute",
+                "--delay",
+                "0",
+                "--state-db",
+                str(state_db),
+            ],
+            deleter_factory=lambda _pdir, _uname: fake,
+        )
     assert rc == 130
+    assert logs_at_signal_time == [0]
+    assert "Interrupt received; stopped cleanly" in caplog.text
     assert fake.deleted_ids == ["1001"]
     with StateStore(state_db) as store:
         assert store.terminal_ids() == {"1001"}

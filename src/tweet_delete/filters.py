@@ -74,7 +74,12 @@ def parse_cutoff(
     reference = datetime.now(UTC) if now is None else now
     if reference.tzinfo is None:
         raise ValueError("now must be timezone-aware")
-    return reference.astimezone(UTC) - timedelta(days=older_than_days)
+    try:
+        return reference.astimezone(UTC) - timedelta(days=older_than_days)
+    except OverflowError as exc:
+        raise ValueError(
+            f"--older-than-days value {older_than_days} is out of valid date range"
+        ) from exc
 
 
 def _validate_tweet_id(raw: str, source: str) -> str:
@@ -94,7 +99,7 @@ def load_keep_ids(
         ids.add(_validate_tweet_id(raw, "--keep-id"))
 
     if keep_file is not None:
-        text = keep_file.read_text(encoding="utf-8")
+        text = keep_file.read_text(encoding="utf-8-sig")
         for line_num, raw_line in enumerate(text.splitlines(), start=1):
             body = raw_line.split("#", 1)[0].strip()
             if not body:

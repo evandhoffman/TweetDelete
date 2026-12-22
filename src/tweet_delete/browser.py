@@ -7,12 +7,15 @@ CAPTCHAs, or account verification challenges.
 
 from __future__ import annotations
 
+import contextlib
 import logging
+import math
 import os
 import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
 from typing import Literal, Protocol
@@ -28,6 +31,10 @@ DEFAULT_PROFILE_DIR = (
 )
 
 _STATUS_ID_RE = re.compile(r"/status/(\d+)")
+_EXACT_STATUS_PATH_RE = re.compile(r"^/(?:i/web|[^/]+)/status/(\d+)/?$")
+
+_OWN_TIMESTAMP_LINK_SELECTOR = 'a:has(time):not([role="link"] a)'
+_OWN_STATUS_LINK_SELECTOR = 'a[href*="/status/"]:not([role="link"] a)'
 
 _CHALLENGE_PATH_PREFIXES = (
     "/account/access",
@@ -67,6 +74,12 @@ _TOMBSTONE_PHRASES = (
 
 class BrowserError(Exception):
     """Raised when the browser session cannot start or fails account checks."""
+
+
+class _MenuSearchStatus(StrEnum):
+    FOUND = "found"
+    ABSENT = "absent"
+    UNAVAILABLE = "unavailable"
 
 
 class ResponseLike(Protocol):
@@ -172,8 +185,8 @@ def tweet_url(tweet: ArchiveTweet, username: str | None) -> str:
     return f"https://x.com/i/web/status/{tweet.tweet_id}"
 
 
-def classify_page_state(url: str, body_text: str) -> DeleteOutcome | None:
-    """Classify login redirects, account challenges, tombstones, or rate limits."""
+def classify_url_state(url: str) -> DeleteOutcome | None:
+    """Classify explicit login or account-challenge URL redirects."""
     path = urlparse(url).path.lower().rstrip("/")
     if any(
         path == prefix or path.startswith(prefix + "/")
@@ -185,7 +198,11 @@ def classify_page_state(url: str, body_text: str) -> DeleteOutcome | None:
         for prefix in _CHALLENGE_PATH_PREFIXES
     ):
         return DeleteOutcome.CHALLENGE_REQUIRED
+    return None
 
+
+def classify_body_state(body_text: str) -> DeleteOutcome | None:
+    """Classify fallback page text when expected UI elements did not render."""
     normalized = body_text.replace("\u2019", "'").lower()
 
     if any(phrase in normalized for phrase in _CHALLENGE_PHRASES):
@@ -203,6 +220,14 @@ def classify_page_state(url: str, body_text: str) -> DeleteOutcome | None:
         return DeleteOutcome.RATE_LIMITED
 
     return None
+
+
+def classify_page_state(url: str, body_text: str) -> DeleteOutcome | None:
+    """Classify URL redirects first, then fallback page text."""
+    url_state = classify_url_state(url)
+    if url_state is not None:
+        return url_state
+    return classify_body_state(body_text)
 
 
 @dataclass
@@ -235,7 +260,7 @@ def _parse_retry_after(headers: dict[str, str]) -> float | None:
     if raw_retry:
         try:
             seconds = float(raw_retry.strip())
-            if seconds >= 0:
+            if math.isfinite(seconds) and seconds >= 0:
                 return seconds
         except ValueError:
             pass
@@ -243,7 +268,8 @@ def _parse_retry_after(headers: dict[str, str]) -> float | None:
     if raw_reset:
         try:
             reset_epoch = float(raw_reset.strip())
-            return max(0.0, reset_epoch - time.time())
+            if math.isfinite(reset_epoch):
+                return max(0.0, reset_epoch - time.time())
         except ValueError:
             pass
     return None
@@ -264,8 +290,37 @@ def _safe_is_visible(locator: LocatorLike, *, timeout_ms: int) -> bool:
 
 
 def _status_id_from_url(url: str) -> str | None:
-    match = _STATUS_ID_RE.search(url)
+    match = _STATUS_ID_RE.search(urlparse(url).path)
     return match.group(1) if match else None
+
+
+def _exact_status_id_from_href(href: str | None) -> str | None:
+    if not href:
+        return None
+    path = urlparse(href.strip()).path
+    match = _EXACT_STATUS_PATH_RE.match(path)
+    return match.group(1) if match else None
+
+
+def _article_own_status_ids(article: LocatorLike, *, timeout_ms: int) -> set[str]:
+    """Return exact status IDs from an article's own permalink anchors.
+
+    Excludes anchors nested inside quote-tweet containers (`[role="link"] a`).
+    """
+    anchors = article.locator(_OWN_TIMESTAMP_LINK_SELECTOR)
+    if anchors.count() <= 0:
+        anchors = article.locator(_OWN_STATUS_LINK_SELECTOR)
+    count = anchors.count()
+    ids: set[str] = set()
+    for idx in range(count):
+        try:
+            href = anchors.nth(idx).get_attribute("href", timeout=timeout_ms)
+        except Exception:
+            continue
+        status_id = _exact_status_id_from_href(href)
+        if status_id is not None:
+            ids.add(status_id)
+    return ids
 
 
 def _find_focal_article(
@@ -273,44 +328,51 @@ def _find_focal_article(
     tweet: ArchiveTweet,
     *,
     timeout_ms: int,
-) -> LocatorLike | None:
-    """Locate the focal tweet article without accidentally selecting a parent post."""
+) -> tuple[LocatorLike, str | None] | None:
+    """Locate the exact focal tweet article without risking a parent or sibling post."""
     articles = page.locator('article[data-testid="tweet"]')
     count = articles.count()
     if count <= 0:
         return None
 
-    target_ids: list[str] = [tweet.tweet_id]
-    if tweet.is_retweet:
-        url_id = _status_id_from_url(page.url)
-        if url_id and url_id not in target_ids:
-            target_ids.append(url_id)
-
-    for target_id in target_ids:
-        link_selector = f'a[href*="/status/{target_id}"]'
+    if not tweet.is_retweet:
         for idx in range(count):
             candidate = articles.nth(idx)
-            if candidate.locator(link_selector).count() > 0 and _safe_is_visible(
+            own_ids = _article_own_status_ids(candidate, timeout_ms=timeout_ms)
+            if tweet.tweet_id in own_ids and _safe_is_visible(
                 candidate, timeout_ms=timeout_ms
             ):
-                return candidate
+                return candidate, tweet.tweet_id
+        return None
 
-    if count == 1 and _safe_is_visible(articles.first, timeout_ms=timeout_ms):
-        if tweet.is_retweet:
-            return articles.first
-        url_id = _status_id_from_url(page.url)
-        if url_id is None or url_id == tweet.tweet_id:
-            return articles.first
-
-    if tweet.is_retweet:
+    url_id = _status_id_from_url(page.url)
+    if url_id is not None and url_id != tweet.tweet_id:
         for idx in range(count):
             candidate = articles.nth(idx)
-            has_rt_btn = (
-                candidate.locator('[data-testid="unretweet"]').count() > 0
-                or candidate.locator('[data-testid="retweet"]').count() > 0
-            )
-            if has_rt_btn and _safe_is_visible(candidate, timeout_ms=timeout_ms):
-                return candidate
+            own_ids = _article_own_status_ids(candidate, timeout_ms=timeout_ms)
+            if url_id in own_ids and _safe_is_visible(candidate, timeout_ms=timeout_ms):
+                return candidate, url_id
+        return None
+
+    for idx in range(count):
+        candidate = articles.nth(idx)
+        own_ids = _article_own_status_ids(candidate, timeout_ms=timeout_ms)
+        if tweet.tweet_id in own_ids and _safe_is_visible(
+            candidate, timeout_ms=timeout_ms
+        ):
+            return candidate, tweet.tweet_id
+
+    unretweet_matches: list[tuple[LocatorLike, str | None]] = []
+    for idx in range(count):
+        candidate = articles.nth(idx)
+        if candidate.locator('[data-testid="unretweet"]').count() > 0 and (
+            _safe_is_visible(candidate, timeout_ms=timeout_ms)
+        ):
+            own_ids = _article_own_status_ids(candidate, timeout_ms=timeout_ms)
+            candidate_id = next(iter(own_ids)) if len(own_ids) == 1 else None
+            unretweet_matches.append((candidate, candidate_id))
+    if len(unretweet_matches) == 1:
+        return unretweet_matches[0]
 
     return None
 
@@ -348,8 +410,8 @@ class PlaywrightDeleter:
             from playwright.sync_api import sync_playwright
         except ImportError as exc:
             raise BrowserError(
-                "Playwright is not installed. Run `uv sync` and "
-                "`uv run playwright install chromium`."
+                "Playwright is not installed. Run `uv sync --frozen` and "
+                "`uv run --frozen playwright install chromium`."
             ) from exc
 
         pw = sync_playwright().start()
@@ -378,18 +440,20 @@ class PlaywrightDeleter:
         self.close()
 
     def close(self) -> None:
-        if self._context is not None:
-            try:
-                self._context.close()
-            finally:
-                self._context = None
-        if self._playwright is not None:
-            try:
-                self._playwright.stop()
-            finally:
-                self._playwright = None
-        if self._injected_page is None:
-            self._page = None
+        try:
+            if self._context is not None:
+                try:
+                    self._context.close()
+                finally:
+                    self._context = None
+        finally:
+            if self._playwright is not None:
+                try:
+                    self._playwright.stop()
+                finally:
+                    self._playwright = None
+            if self._injected_page is None:
+                self._page = None
 
     def _require_page(self) -> PageLike:
         if self._page is None:
@@ -399,7 +463,10 @@ class PlaywrightDeleter:
             )
         return self._page
 
-    def _max_polls(self) -> int:
+    def _max_load_polls(self) -> int:
+        return max(1, self._timeout_ms // self._poll_interval_ms)
+
+    def _max_action_polls(self) -> int:
         return max(1, self._action_timeout_ms // self._poll_interval_ms)
 
     def verify_logged_in(
@@ -410,21 +477,23 @@ class PlaywrightDeleter:
     ) -> str | None:
         """Verify X login state and refuse to proceed if the wrong account is active."""
         page = self._require_page()
-        page.goto(
-            "https://x.com/home",
-            wait_until="domcontentloaded",
-            timeout=self._timeout_ms,
-        )
+        try:
+            page.goto(
+                "https://x.com/home",
+                wait_until="domcontentloaded",
+                timeout=self._timeout_ms,
+            )
+        except Exception as exc:
+            raise BrowserError(f"Failed to load https://x.com/home: {exc}") from exc
 
         profile_link = page.locator('[data-testid="AppTabBar_Profile_Link"]').first
-        for _ in range(self._max_polls()):
-            body = _safe_body_text(page, timeout_ms=self._poll_interval_ms)
-            state = classify_page_state(page.url, body)
-            if state == DeleteOutcome.AUTH_REQUIRED:
+        for _ in range(self._max_load_polls()):
+            url_state = classify_url_state(page.url)
+            if url_state == DeleteOutcome.AUTH_REQUIRED:
                 raise BrowserError(
                     "Not signed in to X. Run `tweet-delete login` and sign in manually."
                 )
-            if state == DeleteOutcome.CHALLENGE_REQUIRED:
+            if url_state == DeleteOutcome.CHALLENGE_REQUIRED:
                 raise BrowserError(
                     "X requires manual account verification. Resolve it in the "
                     "browser window and try again."
@@ -434,12 +503,29 @@ class PlaywrightDeleter:
             page.wait_for_timeout(self._poll_interval_ms)
 
         if not _safe_is_visible(profile_link, timeout_ms=self._poll_interval_ms):
+            body = _safe_body_text(page, timeout_ms=self._poll_interval_ms)
+            body_state = classify_body_state(body)
+            if body_state == DeleteOutcome.AUTH_REQUIRED:
+                raise BrowserError(
+                    "Not signed in to X. Run `tweet-delete login` and sign in manually."
+                )
+            if body_state == DeleteOutcome.CHALLENGE_REQUIRED:
+                raise BrowserError(
+                    "X requires manual account verification. Resolve it in the "
+                    "browser window and try again."
+                )
             raise BrowserError(
                 "Could not confirm an active X login on https://x.com/home. "
                 "Run `tweet-delete login` first."
             )
 
-        href = profile_link.get_attribute("href", timeout=self._action_timeout_ms)
+        try:
+            href = profile_link.get_attribute("href", timeout=self._action_timeout_ms)
+        except Exception as exc:
+            raise BrowserError(
+                f"Failed to read profile link on https://x.com/home: {exc}"
+            ) from exc
+
         if not href:
             raise BrowserError(
                 "Profile link is missing an href attribute on https://x.com/home."
@@ -484,8 +570,9 @@ class PlaywrightDeleter:
         page.goto(url, wait_until="domcontentloaded", timeout=self._timeout_ms)
 
         focal: LocatorLike | None = None
+        focal_id: str | None = None
         body = ""
-        for _ in range(self._max_polls()):
+        for _ in range(self._max_load_polls()):
             if monitor.rate_limited:
                 return DeleteResult(
                     DeleteOutcome.RATE_LIMITED,
@@ -493,26 +580,30 @@ class PlaywrightDeleter:
                     retry_after_seconds=monitor.retry_after_seconds,
                 )
 
-            body = _safe_body_text(page, timeout_ms=self._poll_interval_ms)
-            page_state = classify_page_state(page.url, body)
-            if page_state in (
+            url_state = classify_url_state(page.url)
+            if url_state in (
                 DeleteOutcome.AUTH_REQUIRED,
                 DeleteOutcome.CHALLENGE_REQUIRED,
             ):
-                return DeleteResult(page_state, detail=f"redirected to {page.url}")
+                return DeleteResult(url_state, detail=f"redirected to {page.url}")
 
-            focal = _find_focal_article(page, tweet, timeout_ms=self._poll_interval_ms)
-            if focal is not None:
+            matched = _find_focal_article(
+                page, tweet, timeout_ms=self._poll_interval_ms
+            )
+            if matched is not None:
+                focal, focal_id = matched
                 break
-            if page_state in (
-                DeleteOutcome.ALREADY_DELETED,
-                DeleteOutcome.RATE_LIMITED,
-            ):
-                return DeleteResult(
-                    page_state,
-                    detail="detected on status page",
-                    retry_after_seconds=monitor.retry_after_seconds,
-                )
+
+            articles_count = page.locator('article[data-testid="tweet"]').count()
+            if articles_count == 0:
+                body = _safe_body_text(page, timeout_ms=self._poll_interval_ms)
+                body_state = classify_body_state(body)
+                if body_state is not None:
+                    return DeleteResult(
+                        body_state,
+                        detail="detected on status page",
+                        retry_after_seconds=monitor.retry_after_seconds,
+                    )
             page.wait_for_timeout(self._poll_interval_ms)
 
         if monitor.rate_limited:
@@ -523,6 +614,7 @@ class PlaywrightDeleter:
             )
 
         if focal is None:
+            body = _safe_body_text(page, timeout_ms=self._poll_interval_ms)
             page_state = classify_page_state(page.url, body)
             if page_state is not None:
                 return DeleteResult(
@@ -535,13 +627,15 @@ class PlaywrightDeleter:
             )
 
         if tweet.is_retweet:
-            return self._unretweet_focal(page, focal, monitor)
+            return self._unretweet_focal(page, tweet, focal, focal_id, monitor)
         return self._delete_focal_post(page, tweet, focal, monitor)
 
     def _unretweet_focal(
         self,
         page: PageLike,
+        tweet: ArchiveTweet,
         focal: LocatorLike,
+        focal_id: str | None,
         monitor: _ResponseMonitor,
     ) -> DeleteResult:
         unretweet_btn = focal.locator('[data-testid="unretweet"]').first
@@ -549,13 +643,14 @@ class PlaywrightDeleter:
 
         if not _safe_is_visible(unretweet_btn, timeout_ms=self._poll_interval_ms):
             if _safe_is_visible(retweet_btn, timeout_ms=self._poll_interval_ms):
+                if focal_id == tweet.tweet_id:
+                    return self._delete_focal_post(page, tweet, focal, monitor)
                 return DeleteResult(
                     DeleteOutcome.ALREADY_DELETED, detail="already unretweeted"
                 )
-            body = _safe_body_text(page, timeout_ms=self._poll_interval_ms)
-            state = classify_page_state(page.url, body)
-            if state is not None:
-                return DeleteResult(state, detail="detected before unretweet")
+            url_state = classify_url_state(page.url)
+            if url_state is not None:
+                return DeleteResult(url_state, detail="redirected before unretweet")
             return DeleteResult(
                 DeleteOutcome.FAILED, detail="unretweet button not visible"
             )
@@ -564,7 +659,7 @@ class PlaywrightDeleter:
         confirm = page.locator('[data-testid="unretweetConfirm"]').first
         confirm.click(timeout=self._action_timeout_ms)
 
-        for _ in range(self._max_polls()):
+        for _ in range(self._max_action_polls()):
             if monitor.rate_limited:
                 return DeleteResult(
                     DeleteOutcome.RATE_LIMITED,
@@ -588,14 +683,13 @@ class PlaywrightDeleter:
                     DeleteOutcome.FAILED,
                     detail=f"DeleteRetweet returned HTTP {status_code}",
                 )
-            body = _safe_body_text(page, timeout_ms=self._poll_interval_ms)
-            page_state = classify_page_state(page.url, body)
-            if page_state in (
+            url_state = classify_url_state(page.url)
+            if url_state in (
                 DeleteOutcome.AUTH_REQUIRED,
                 DeleteOutcome.CHALLENGE_REQUIRED,
             ):
                 return DeleteResult(
-                    page_state, detail=f"redirected to {page.url} during unretweet"
+                    url_state, detail=f"redirected to {page.url} during unretweet"
                 )
             page.wait_for_timeout(self._poll_interval_ms)
 
@@ -612,26 +706,31 @@ class PlaywrightDeleter:
     ) -> DeleteResult:
         caret = focal.locator('[data-testid="caret"]').first
         if not _safe_is_visible(caret, timeout_ms=self._poll_interval_ms):
-            body = _safe_body_text(page, timeout_ms=self._poll_interval_ms)
-            state = classify_page_state(page.url, body)
-            if state is not None:
-                return DeleteResult(state, detail="detected before caret click")
+            url_state = classify_url_state(page.url)
+            if url_state is not None:
+                return DeleteResult(url_state, detail="redirected before caret click")
             return DeleteResult(DeleteOutcome.FAILED, detail="caret menu not visible")
 
         caret.click(timeout=self._action_timeout_ms)
 
-        delete_item = self._find_delete_menu_item(page)
-        if delete_item is None:
+        menu_status, delete_item = self._find_delete_menu_item(page)
+        if menu_status == _MenuSearchStatus.ABSENT:
             page.keyboard.press("Escape")
             return DeleteResult(
                 DeleteOutcome.NOT_OWNED, detail="Delete menu item absent"
+            )
+        if menu_status == _MenuSearchStatus.UNAVAILABLE or delete_item is None:
+            with contextlib.suppress(Exception):
+                page.keyboard.press("Escape")
+            return DeleteResult(
+                DeleteOutcome.FAILED, detail="action menu did not render cleanly"
             )
 
         delete_item.click(timeout=self._action_timeout_ms)
         confirm = page.locator('[data-testid="confirmationSheetConfirm"]').first
         confirm.click(timeout=self._action_timeout_ms)
 
-        for _ in range(self._max_polls()):
+        for _ in range(self._max_action_polls()):
             if monitor.rate_limited:
                 return DeleteResult(
                     DeleteOutcome.RATE_LIMITED,
@@ -645,21 +744,25 @@ class PlaywrightDeleter:
                     DeleteOutcome.FAILED,
                     detail=f"DeleteTweet returned HTTP {monitor.delete_tweet_status}",
                 )
-            body = _safe_body_text(page, timeout_ms=self._poll_interval_ms)
-            page_state = classify_page_state(page.url, body)
-            if page_state in (
+            url_state = classify_url_state(page.url)
+            if url_state in (
                 DeleteOutcome.AUTH_REQUIRED,
                 DeleteOutcome.CHALLENGE_REQUIRED,
             ):
                 return DeleteResult(
-                    page_state, detail=f"redirected to {page.url} during delete"
+                    url_state, detail=f"redirected to {page.url} during delete"
+                )
+            if _status_id_from_url(page.url) != tweet.tweet_id:
+                return DeleteResult(
+                    DeleteOutcome.DELETED, detail="navigated away from deleted post"
                 )
             if (
-                page_state == DeleteOutcome.ALREADY_DELETED
-                or tweet.tweet_id not in page.url
+                not _safe_is_visible(focal, timeout_ms=self._poll_interval_ms)
+                or _find_focal_article(page, tweet, timeout_ms=self._poll_interval_ms)
+                is None
             ):
                 return DeleteResult(
-                    DeleteOutcome.DELETED, detail="post removed from page"
+                    DeleteOutcome.DELETED, detail="focal article removed from page"
                 )
             page.wait_for_timeout(self._poll_interval_ms)
 
@@ -667,22 +770,33 @@ class PlaywrightDeleter:
             DeleteOutcome.FAILED, detail="delete confirmation not observed"
         )
 
-    def _find_delete_menu_item(self, page: PageLike) -> LocatorLike | None:
-        menu_items = page.locator('[role="menuitem"]')
-        for _ in range(self._max_polls()):
-            count = menu_items.count()
-            if count > 0:
-                for idx in range(count):
-                    item = menu_items.nth(idx)
-                    try:
-                        text = item.inner_text(timeout=self._poll_interval_ms).strip()
-                    except Exception:
-                        continue
-                    if text == "Delete":
-                        return item
-                return None
+    def _find_delete_menu_item(
+        self, page: PageLike
+    ) -> tuple[_MenuSearchStatus, LocatorLike | None]:
+        menu = page.locator('[role="menu"]')
+        menu_items = page.locator('[role="menu"] [role="menuitem"]')
+        for _ in range(self._max_action_polls()):
+            if menu.count() > 0 and _safe_is_visible(
+                menu.first, timeout_ms=self._poll_interval_ms
+            ):
+                count = menu_items.count()
+                if count > 0:
+                    had_read_error = False
+                    for idx in range(count):
+                        item = menu_items.nth(idx)
+                        try:
+                            text = item.inner_text(
+                                timeout=self._poll_interval_ms
+                            ).strip()
+                        except Exception:
+                            had_read_error = True
+                            continue
+                        if text == "Delete":
+                            return _MenuSearchStatus.FOUND, item
+                    if not had_read_error:
+                        return _MenuSearchStatus.ABSENT, None
             page.wait_for_timeout(self._poll_interval_ms)
-        return None
+        return _MenuSearchStatus.UNAVAILABLE, None
 
 
 def _default_wait_for_enter() -> None:
@@ -704,7 +818,10 @@ def open_login_session(
 
     with PlaywrightDeleter(profile_dir=profile_dir, page=page) as deleter:
         active_page = deleter._require_page()
-        active_page.goto("https://x.com/home", wait_until="domcontentloaded")
+        try:
+            active_page.goto("https://x.com/home", wait_until="domcontentloaded")
+        except Exception as exc:
+            raise BrowserError(f"Failed to load https://x.com/home: {exc}") from exc
         logger.info("Opened Chromium with persistent profile at %s", profile_dir)
         logger.info(
             "Sign in to x.com manually in the browser window, complete any 2FA "

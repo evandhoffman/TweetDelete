@@ -22,6 +22,9 @@ _TWEET_FILE_FAMILIES: tuple[re.Pattern[str], ...] = (
 )
 
 
+_HEADERS_FILE_RE = re.compile(r"^tweet-headers(?:-part(\d+))?\.js$")
+
+
 class ArchiveError(Exception):
     """Raised when an X Data Archive is missing, unreadable, or malformed."""
 
@@ -46,6 +49,7 @@ class ArchiveData:
     tweets: tuple[ArchiveTweet, ...]
     username: str | None
     source_files: tuple[str, ...]
+    headers_only: bool = False
 
 
 def _parse_js_array(raw_text: str, source: str) -> list[object]:
@@ -111,8 +115,10 @@ def _parse_tweet_entry(entry: object, source: str) -> ArchiveTweet:
     if raw_id is None or isinstance(raw_id, bool):
         raise ArchiveError(f"{source}: tweet entry is missing id_str/id")
     tweet_id = str(raw_id).strip()
-    if not tweet_id:
-        raise ArchiveError(f"{source}: tweet entry has empty id_str/id")
+    if not tweet_id or not (tweet_id.isascii() and tweet_id.isdigit()):
+        raise ArchiveError(
+            f"{source}: tweet entry has invalid non-numeric id {tweet_id!r}"
+        )
 
     created_raw = raw.get("created_at")
     if not isinstance(created_raw, str) or not created_raw.strip():
@@ -227,6 +233,13 @@ def _select_source_files(
     )
 
 
+def _is_headers_only_sources(tweet_files: list[str]) -> bool:
+    return bool(tweet_files) and all(
+        _HEADERS_FILE_RE.match(PurePosixPath(path).name) is not None
+        for path in tweet_files
+    )
+
+
 def _build_archive_data(
     tweet_files: list[str],
     read_text: Callable[[str], str],
@@ -250,17 +263,14 @@ def _build_archive_data(
     ordered = tuple(
         sorted(
             seen.values(),
-            key=lambda t: (
-                t.created_at,
-                int(t.tweet_id) if t.tweet_id.isdigit() else 0,
-                t.tweet_id,
-            ),
+            key=lambda t: (t.created_at, int(t.tweet_id)),
         )
     )
     return ArchiveData(
         tweets=ordered,
         username=username,
         source_files=tuple(tweet_files),
+        headers_only=_is_headers_only_sources(tweet_files),
     )
 
 
@@ -272,7 +282,14 @@ def _load_from_reader(
 
     username: str | None = None
     if account_file is not None:
-        username = _extract_username(read_text(account_file), account_file)
+        try:
+            account_text = read_text(account_file)
+        except (ArchiveError, OSError, UnicodeDecodeError) as exc:
+            logger.warning(
+                "Ignoring unreadable account metadata (%s): %s", account_file, exc
+            )
+        else:
+            username = _extract_username(account_text, account_file)
 
     return _build_archive_data(tweet_files, read_text, username=username)
 

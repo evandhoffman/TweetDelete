@@ -7,6 +7,7 @@ import logging
 import os
 import shlex
 import signal
+import sqlite3
 import sys
 import threading
 from collections.abc import Callable, Sequence
@@ -270,8 +271,53 @@ def _build_filter_result(
     return config, select_tweets(archive.tweets, config)
 
 
+def _has_non_cutoff_filters(args: argparse.Namespace) -> bool:
+    return bool(
+        args.no_posts
+        or args.no_retweets
+        or args.keep_id
+        or args.keep_file is not None
+        or args.min_likes_to_keep is not None
+        or args.min_retweets_to_keep is not None
+    )
+
+
+def _validate_headers_only(archive: ArchiveData, args: argparse.Namespace) -> bool:
+    if not archive.headers_only:
+        return True
+    logger.warning(
+        "Archive loaded from tweet-headers.js lacks tweet text, retweet flags, "
+        "and engagement counts; use tweets.js for full filtering."
+    )
+    unsupported: list[str] = []
+    if args.min_likes_to_keep is not None:
+        unsupported.append("--min-likes-to-keep")
+    if args.min_retweets_to_keep is not None:
+        unsupported.append("--min-retweets-to-keep")
+    if args.no_posts:
+        unsupported.append("--no-posts")
+    if args.no_retweets:
+        unsupported.append("--no-retweets")
+    if unsupported:
+        logger.error(
+            "Cannot use %s with headers-only tweet-headers.js; export and pass "
+            "tweets.js instead.",
+            ", ".join(unsupported),
+        )
+        return False
+    return True
+
+
 def _cmd_inspect(args: argparse.Namespace) -> int:
+    has_cutoff = args.before is not None or args.older_than_days is not None
+    if not has_cutoff and _has_non_cutoff_filters(args):
+        logger.error("Filter flags require --before or --older-than-days.")
+        return 2
+
     archive = load_archive(args.archive)
+    if not _validate_headers_only(archive, args):
+        return 2
+
     posts, replies, retweets = _count_kinds(archive.tweets)
     logger.info(
         "Archive: %s (%d source file(s): %s)",
@@ -297,7 +343,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             archive.tweets[-1].created_at.isoformat(),
         )
 
-    if args.before is not None or args.older_than_days is not None:
+    if has_cutoff:
         config, filtered = _build_filter_result(archive, args)
         sel_posts, sel_replies, sel_rts = _count_kinds(filtered.selected)
         logger.info(
@@ -360,6 +406,8 @@ def _cmd_run(
     pause_handler: Callable[[DeleteResult], bool] | None = None,
 ) -> int:
     archive = load_archive(args.archive)
+    if not _validate_headers_only(archive, args):
+        return 2
     config, filtered = _build_filter_result(archive, args)
     run_config = RunConfig(
         limit=args.limit,
@@ -437,11 +485,15 @@ def _cmd_run(
     previous_sigint = signal.getsignal(signal.SIGINT)
 
     def _handle_sigint(_signum: int, _frame: FrameType | None) -> None:
+        # Never log inside a signal handler (reentrant stdio hazard).
         if not stop_event.is_set():
-            logger.warning(
-                "Interrupt received; finishing current tweet and stopping cleanly."
-            )
             stop_event.set()
+        else:
+            signal.signal(signal.SIGINT, previous_sigint)
+            raise KeyboardInterrupt
+
+    def _interruptible_sleep(seconds: float) -> None:
+        stop_event.wait(seconds)
 
     on_pause: Callable[[DeleteResult], bool] | None
     if args.non_interactive:
@@ -479,11 +531,17 @@ def _cmd_run(
                 store,
                 deleter,
                 run_config,
+                sleep_fn=_interruptible_sleep,
                 on_pause=on_pause,
                 stop_requested=stop_event.is_set,
             )
     finally:
         signal.signal(signal.SIGINT, previous_sigint)
+
+    if summary.stopped_reason == "interrupted":
+        logger.warning(
+            "Interrupt received; stopped cleanly after finishing current tweet."
+        )
 
     logger.info(
         "Run complete: attempted=%d deleted=%d unretweeted=%d already_deleted=%d "
@@ -573,9 +631,12 @@ def main(
             )
         if args.command == "status":
             return _cmd_status(args)
-    except (ArchiveError, BrowserError, ValueError, OSError) as exc:
+    except (ArchiveError, BrowserError, ValueError, OSError, sqlite3.Error) as exc:
         logger.error("%s", exc)
         return 1
+    except KeyboardInterrupt:
+        logger.warning("Aborted by interrupt.")
+        return 130
 
     logger.error("%s", parser.format_usage().strip())
     return 2

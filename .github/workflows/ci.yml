@@ -50,6 +50,8 @@ jobs:
           fi
       - name: check version sync
         run: uv run --frozen python scripts/check_version.py
+      - name: check public-repo hygiene
+        run: uv run --frozen python scripts/check_public.py
       - name: check commit hygiene
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -60,7 +62,7 @@ jobs:
         run: |
           if [ "$EVENT_NAME" = "pull_request" ]; then
             uv run --frozen python scripts/refuse_session_ids.py --git-range "${PR_BASE}..${PR_HEAD}"
-            uv run --frozen python scripts/refuse_session_ids.py --text "${PR_TITLE}
+            uv run --frozen python scripts/refuse_session_ids.py --text="${PR_TITLE}
           ${PR_BODY}"
           else
             uv run --frozen python scripts/refuse_session_ids.py --git-range HEAD

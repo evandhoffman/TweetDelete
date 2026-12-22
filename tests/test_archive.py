@@ -175,9 +175,62 @@ def test_load_archive_falls_back_to_tweet_headers_js(tmp_path: Path) -> None:
     data = load_archive(tmp_path)
     assert data.username is None
     assert data.source_files == ("tweet-headers.js",)
+    assert data.headers_only is True
     assert len(data.tweets) == 1
     assert data.tweets[0].tweet_id == "9001"
     assert data.tweets[0].full_text == ""
+
+
+def test_load_archive_rejects_non_ascii_or_non_numeric_tweet_ids(
+    tmp_path: Path,
+) -> None:
+    for bad_id in ("²", "abc123", "123 456"):
+        bad = tmp_path / f"bad_{abs(hash(bad_id))}.js"
+        bad.write_text(
+            _tweet_js(
+                "tweets.part0",
+                [
+                    {
+                        "tweet": {
+                            "id_str": bad_id,
+                            "created_at": "Sun Mar 01 00:00:00 +0000 2020",
+                            "full_text": "bad id",
+                        }
+                    }
+                ],
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ArchiveError, match="invalid non-numeric id"):
+            load_archive(bad)
+
+
+def test_load_archive_warns_and_continues_on_non_utf8_account_js_in_zip(
+    tmp_path: Path,
+) -> None:
+    archive_zip = tmp_path / "bad-account.zip"
+    with zipfile.ZipFile(archive_zip, "w") as zf:
+        zf.writestr(
+            "data/tweets.js",
+            _tweet_js(
+                "tweets.part0",
+                [
+                    {
+                        "tweet": {
+                            "id_str": "100",
+                            "created_at": "Sun Mar 01 00:00:00 +0000 2020",
+                            "full_text": "hello",
+                        }
+                    }
+                ],
+            ),
+        )
+        zf.writestr("data/account.js", b"\xff\xfe\x00invalid utf-8")
+
+    data = load_archive(archive_zip)
+    assert data.username is None
+    assert data.headers_only is False
+    assert [t.tweet_id for t in data.tweets] == ["100"]
 
 
 def test_load_archive_standalone_js_without_account_js(tmp_path: Path) -> None:

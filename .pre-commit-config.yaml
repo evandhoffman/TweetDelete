@@ -5,12 +5,19 @@ default_stages: [pre-commit]
 repos:
   - repo: local
     hooks:
+      # Public-repo guard runs first before any hook can reformat or commit.
+      # `language: python`, not `system`: works in a bare `git commit` hook.
+      - id: check-public
+        name: guard public repo against private IPs, paths, and runners
+        entry: python3 scripts/check_public.py
+        language: python
+        pass_filenames: false
       # Baseline D6: no session URL, ID, or trailer in a commit message.
       # `language: python`, not `system`: a bare `git commit` then runs
       # even when PATH lacks uv. The script uses the stdlib only.
       - id: refuse-session-ids
         name: no agent session URL, ID, or trailer in the commit message
-        entry: python scripts/refuse_session_ids.py
+        entry: python3 scripts/refuse_session_ids.py
         language: python
         stages: [commit-msg]
   - repo: https://github.com/pre-commit/pre-commit-hooks

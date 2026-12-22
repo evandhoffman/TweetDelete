@@ -59,6 +59,17 @@ def _ensure_parent_dir(db_path: Path) -> None:
         os.chmod(parent, 0o700)
 
 
+def _chmod_private_db_files(db_path: Path) -> None:
+    """Restrict SQLite database and WAL/SHM sidecar files to owner read/write."""
+    for candidate in (
+        db_path,
+        Path(f"{db_path}-wal"),
+        Path(f"{db_path}-shm"),
+    ):
+        if candidate.exists():
+            os.chmod(candidate, 0o600)
+
+
 class StateStore:
     """SQLite store tracking attempted and completed tweet deletions."""
 
@@ -69,6 +80,7 @@ class StateStore:
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
+        _chmod_private_db_files(db_path)
         self._closed = False
 
     @property

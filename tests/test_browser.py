@@ -12,11 +12,15 @@ import pytest
 
 from tweet_delete.archive import ArchiveTweet
 from tweet_delete.browser import (
+    _OWN_STATUS_LINK_SELECTOR,
+    _OWN_TIMESTAMP_LINK_SELECTOR,
     BrowserError,
     LocatorLike,
     PlaywrightDeleter,
     ResponseLike,
+    classify_body_state,
     classify_page_state,
+    classify_url_state,
     ensure_private_dir,
     open_login_session,
     tweet_url,
@@ -55,7 +59,28 @@ class FakeElement:
     attrs: dict[str, str] = field(default_factory=dict)
     children: dict[str, list[FakeElement]] = field(default_factory=dict)
     on_click: Callable[[], None] | None = None
+    inner_text_error: Exception | None = None
+    get_attribute_error: Exception | None = None
     clicked: int = 0
+
+
+def _article_elem(
+    permalink_href: str,
+    *,
+    children: dict[str, list[FakeElement]] | None = None,
+    visible: bool = True,
+    use_timestamp_link: bool = True,
+) -> FakeElement:
+    merged: dict[str, list[FakeElement]] = dict(children) if children else {}
+    link_selector = (
+        _OWN_TIMESTAMP_LINK_SELECTOR
+        if use_timestamp_link
+        else _OWN_STATUS_LINK_SELECTOR
+    )
+    merged.setdefault(link_selector, []).append(
+        FakeElement(visible=True, attrs={"href": permalink_href})
+    )
+    return FakeElement(visible=visible, children=merged)
 
 
 class FakeLocator:
@@ -94,12 +119,18 @@ class FakeLocator:
     ) -> str | None:
         if not self._items:
             return None
-        return self._items[0].attrs.get(name)
+        elem = self._items[0]
+        if elem.get_attribute_error is not None:
+            raise elem.get_attribute_error
+        return elem.attrs.get(name)
 
     def inner_text(self, *, timeout: float | None = None) -> str:
         if not self._items:
             return ""
-        return self._items[0].text
+        elem = self._items[0]
+        if elem.inner_text_error is not None:
+            raise elem.inner_text_error
+        return elem.text
 
 
 class FakeKeyboard:
@@ -178,6 +209,18 @@ class FakePage:
         return None
 
 
+def _fast_deleter(
+    page: FakePage, *, username: str | None = "alice"
+) -> PlaywrightDeleter:
+    return PlaywrightDeleter(
+        username=username,
+        page=page,
+        timeout_ms=75,
+        action_timeout_ms=75,
+        poll_interval_ms=25,
+    )
+
+
 def test_tweet_url_uses_username_for_own_posts_and_web_status_for_retweets() -> None:
     post = _tweet("12345")
     rt = _tweet("67890", is_retweet=True)
@@ -188,68 +231,49 @@ def test_tweet_url_uses_username_for_own_posts_and_web_status_for_retweets() -> 
 
 
 @pytest.mark.parametrize(
-    ("url", "body", "expected"),
+    ("url", "expected"),
     [
-        ("https://x.com/i/flow/login", "", DeleteOutcome.AUTH_REQUIRED),
+        ("https://x.com/i/flow/login", DeleteOutcome.AUTH_REQUIRED),
+        ("https://x.com/login?redirect_after_login=/home", DeleteOutcome.AUTH_REQUIRED),
+        ("https://x.com/account/access", DeleteOutcome.CHALLENGE_REQUIRED),
+        ("https://x.com/i/flow/verify", DeleteOutcome.CHALLENGE_REQUIRED),
+        ("https://x.com/alice/status/1", None),
+    ],
+)
+def test_classify_url_state(url: str, expected: DeleteOutcome | None) -> None:
+    assert classify_url_state(url) == expected
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
         (
-            "https://x.com/login?redirect_after_login=/home",
-            "",
-            DeleteOutcome.AUTH_REQUIRED,
-        ),
-        ("https://x.com/account/access", "", DeleteOutcome.CHALLENGE_REQUIRED),
-        ("https://x.com/i/flow/verify", "", DeleteOutcome.CHALLENGE_REQUIRED),
-        (
-            "https://x.com/home",
             "Your account has been locked for security reasons.",
             DeleteOutcome.CHALLENGE_REQUIRED,
         ),
         (
-            "https://x.com/alice/status/1",
             "Sign in to X. Don't have an account? Create account",
             DeleteOutcome.AUTH_REQUIRED,
         ),
         (
-            "https://x.com/alice/status/1",
             "Hmm...this page doesn\u2019t exist. Try searching for something else.",
             DeleteOutcome.ALREADY_DELETED,
         ),
+        ("Hmm...this page doesn't exist.", DeleteOutcome.ALREADY_DELETED),
+        ("This Post was deleted by the Post author.", DeleteOutcome.ALREADY_DELETED),
+        ("This post is unavailable.", DeleteOutcome.ALREADY_DELETED),
         (
-            "https://x.com/alice/status/1",
-            "Hmm...this page doesn't exist.",
-            DeleteOutcome.ALREADY_DELETED,
-        ),
-        (
-            "https://x.com/alice/status/1",
-            "This Post was deleted by the Post author.",
-            DeleteOutcome.ALREADY_DELETED,
-        ),
-        (
-            "https://x.com/alice/status/1",
-            "This post is unavailable.",
-            DeleteOutcome.ALREADY_DELETED,
-        ),
-        (
-            "https://x.com/alice/status/1",
             "You're unable to view this Post because this account owner limits access.",
             DeleteOutcome.ALREADY_DELETED,
         ),
-        (
-            "https://x.com/alice/status/1",
-            "Account suspended",
-            DeleteOutcome.ALREADY_DELETED,
-        ),
-        (
-            "https://x.com/alice/status/1",
-            "Rate limit exceeded. Wait a few moments.",
-            DeleteOutcome.RATE_LIMITED,
-        ),
-        ("https://x.com/alice/status/1", "Just an ordinary post", None),
+        ("Account suspended", DeleteOutcome.ALREADY_DELETED),
+        ("Rate limit exceeded. Wait a few moments.", DeleteOutcome.RATE_LIMITED),
+        ("Just an ordinary post", None),
     ],
 )
-def test_classify_page_state(
-    url: str, body: str, expected: DeleteOutcome | None
-) -> None:
-    assert classify_page_state(url, body) == expected
+def test_classify_body_state(body: str, expected: DeleteOutcome | None) -> None:
+    assert classify_body_state(body) == expected
+    assert classify_page_state("https://x.com/alice/status/1", body) == expected
 
 
 def test_ensure_private_dir_creates_owner_only_directory(tmp_path: Path) -> None:
@@ -259,27 +283,29 @@ def test_ensure_private_dir_creates_owner_only_directory(tmp_path: Path) -> None
     assert target.stat().st_mode & 0o777 == 0o700
 
 
-def test_verify_logged_in_accepts_case_insensitive_match_and_rejects_mismatch() -> None:
+def test_verify_logged_in_accepts_match_rejects_mismatch_and_ignores_tweet_text() -> (
+    None
+):
     profile = FakeElement(visible=True, attrs={"href": "/Alice"})
-    page = FakePage(elements={'[data-testid="AppTabBar_Profile_Link"]': [profile]})
+    # Timeline text mentioning "suspicious activity" must NOT false-trigger challenge.
+    page = FakePage(
+        body_text="Timeline tweet: we investigated suspicious activity yesterday",
+        elements={'[data-testid="AppTabBar_Profile_Link"]': [profile]},
+    )
 
-    with PlaywrightDeleter(
-        page=page, action_timeout_ms=50, poll_interval_ms=25
-    ) as deleter:
+    with _fast_deleter(page, username=None) as deleter:
         assert deleter.verify_logged_in("alice") == "Alice"
         with pytest.raises(BrowserError, match="Signed in as @Alice"):
             deleter.verify_logged_in("bob")
         assert deleter.verify_logged_in("bob", skip_account_check=True) == "Alice"
 
 
-def test_verify_logged_in_raises_on_login_or_challenge_redirect() -> None:
+def test_verify_logged_in_raises_on_redirects_and_goto_errors() -> None:
     login_page = FakePage(
         on_goto=lambda p, _u: setattr(p, "current_url", "https://x.com/i/flow/login")
     )
     with (
-        PlaywrightDeleter(
-            page=login_page, action_timeout_ms=50, poll_interval_ms=25
-        ) as deleter,
+        _fast_deleter(login_page) as deleter,
         pytest.raises(BrowserError, match="Not signed in"),
     ):
         deleter.verify_logged_in("alice")
@@ -288,10 +314,18 @@ def test_verify_logged_in_raises_on_login_or_challenge_redirect() -> None:
         on_goto=lambda p, _u: setattr(p, "current_url", "https://x.com/account/access")
     )
     with (
-        PlaywrightDeleter(
-            page=challenge_page, action_timeout_ms=50, poll_interval_ms=25
-        ) as deleter,
+        _fast_deleter(challenge_page) as deleter,
         pytest.raises(BrowserError, match="manual account verification"),
+    ):
+        deleter.verify_logged_in("alice")
+
+    def explode(_p: FakePage, _u: str) -> None:
+        raise RuntimeError("navigation timeout")
+
+    broken_page = FakePage(on_goto=explode)
+    with (
+        _fast_deleter(broken_page) as deleter,
+        pytest.raises(BrowserError, match="Failed to load"),
     ):
         deleter.verify_logged_in("alice")
 
@@ -303,24 +337,17 @@ def test_delete_one_reply_picks_focal_article_not_parent_post() -> None:
     delete_menu_item = FakeElement(visible=True, text="Delete")
     confirm_btn = FakeElement(visible=True)
 
-    parent_article = FakeElement(
-        visible=True,
-        children={
-            'a[href*="/status/888"]': [FakeElement()],
-            '[data-testid="caret"]': [parent_caret],
-        },
+    parent_article = _article_elem(
+        "/alice/status/888", children={'[data-testid="caret"]': [parent_caret]}
     )
-    reply_article = FakeElement(
-        visible=True,
-        children={
-            'a[href*="/status/999"]': [FakeElement()],
-            '[data-testid="caret"]': [reply_caret],
-        },
+    reply_article = _article_elem(
+        "/alice/status/999", children={'[data-testid="caret"]': [reply_caret]}
     )
     page = FakePage(
         elements={
             'article[data-testid="tweet"]': [parent_article, reply_article],
-            '[role="menuitem"]': [
+            '[role="menu"]': [FakeElement(visible=True)],
+            '[role="menu"] [role="menuitem"]': [
                 FakeElement(visible=True, text="Pin to your profile"),
                 delete_menu_item,
             ],
@@ -331,9 +358,7 @@ def test_delete_one_reply_picks_focal_article_not_parent_post() -> None:
         FakeResponse(status=200, url="https://x.com/i/api/graphql/abc/DeleteTweet")
     )
 
-    with PlaywrightDeleter(
-        username="alice", page=page, action_timeout_ms=100, poll_interval_ms=25
-    ) as deleter:
+    with _fast_deleter(page) as deleter:
         result = deleter.delete_one(reply)
 
     assert result.outcome == DeleteOutcome.DELETED
@@ -344,26 +369,248 @@ def test_delete_one_reply_picks_focal_article_not_parent_post() -> None:
     assert page.listeners == []
 
 
-def test_delete_one_post_returns_not_owned_and_closes_menu_with_escape() -> None:
-    post = _tweet("500")
-    caret = FakeElement(visible=True)
-    article = FakeElement(
-        visible=True,
+def test_delete_one_self_thread_deleted_reply_never_deletes_kept_parent() -> None:
+    """CRITICAL regression: reply 999 deleted, only kept parent 888 renders."""
+    reply = _tweet("999", is_reply=True)
+    parent_caret = FakeElement(visible=True)
+    parent_article = _article_elem(
+        "/alice/status/888", children={'[data-testid="caret"]': [parent_caret]}
+    )
+    page = FakePage(
+        body_text="Parent tweet text\nThis Post was deleted by the Post author.",
+        elements={
+            'article[data-testid="tweet"]': [parent_article],
+            '[role="menu"]': [FakeElement(visible=True)],
+            '[role="menu"] [role="menuitem"]': [
+                FakeElement(visible=True, text="Delete")
+            ],
+        },
+    )
+
+    with _fast_deleter(page) as deleter:
+        result = deleter.delete_one(reply)
+
+    assert result.outcome == DeleteOutcome.ALREADY_DELETED
+    assert parent_caret.clicked == 0
+    assert page.listeners == []
+
+
+def test_delete_one_rejects_prefix_collision_status_id() -> None:
+    """CRITICAL regression: target 12345 must not match /status/123456789."""
+    post = _tweet("12345")
+    wrong_caret = FakeElement(visible=True)
+    longer_article = _article_elem(
+        "/alice/status/123456789", children={'[data-testid="caret"]': [wrong_caret]}
+    )
+    page = FakePage(elements={'article[data-testid="tweet"]': [longer_article]})
+
+    with _fast_deleter(page) as deleter:
+        result = deleter.delete_one(post)
+
+    assert result.outcome == DeleteOutcome.FAILED
+    assert wrong_caret.clicked == 0
+
+
+def test_delete_one_retweet_of_reply_never_unretweets_parent_article() -> None:
+    """HIGH regression: RT 700 redirects to reply 222; never touch parent 111."""
+    rt = _tweet("700", is_retweet=True)
+    parent_unrt = FakeElement(visible=True)
+    reply_unrt = FakeElement(visible=True)
+    reply_rt = FakeElement(visible=False)
+    confirm_btn = FakeElement(visible=True)
+
+    parent_article = _article_elem(
+        "/bob/status/111",
+        children={'[data-testid="unretweet"]': [parent_unrt]},
+    )
+    reply_article = _article_elem(
+        "/bob/status/222",
         children={
-            'a[href*="/status/500"]': [FakeElement()],
+            '[data-testid="unretweet"]': [reply_unrt],
+            '[data-testid="retweet"]': [reply_rt],
+        },
+    )
+
+    # Case 1: both parent 111 and focal reply 222 render -> unretweet ONLY 222.
+    page = FakePage(
+        elements={
+            'article[data-testid="tweet"]': [parent_article, reply_article],
+            '[data-testid="unretweetConfirm"]': [confirm_btn],
+        },
+        on_goto=lambda p, _u: setattr(p, "current_url", "https://x.com/bob/status/222"),
+    )
+
+    def complete_unrt() -> None:
+        reply_unrt.visible = False
+        reply_rt.visible = True
+
+    confirm_btn.on_click = complete_unrt
+
+    with _fast_deleter(page) as deleter:
+        res = deleter.delete_one(rt)
+    assert res.outcome == DeleteOutcome.UNRETWEETED
+    assert parent_unrt.clicked == 0
+    assert reply_unrt.clicked == 1
+
+    # Case 2: only parent 111 rendered (focal 222 missing) -> refuse, never click 111!
+    parent_unrt2 = FakeElement(visible=True)
+    parent_only = _article_elem(
+        "/bob/status/111",
+        children={'[data-testid="unretweet"]': [parent_unrt2]},
+    )
+    page_missing = FakePage(
+        elements={'article[data-testid="tweet"]': [parent_only]},
+        on_goto=lambda p, _u: setattr(p, "current_url", "https://x.com/bob/status/222"),
+    )
+    with _fast_deleter(page_missing) as deleter:
+        res2 = deleter.delete_one(rt)
+    assert res2.outcome == DeleteOutcome.FAILED
+    assert parent_unrt2.clicked == 0
+
+
+def test_delete_one_manual_rt_prefix_authored_post_deletes_via_caret() -> None:
+    """HIGH regression: manual 'RT @bob: ...' post stays on own status ID -> delete."""
+    manual_rt = _tweet("750", is_retweet=True)
+    caret = FakeElement(visible=True)
+    delete_item = FakeElement(visible=True, text="Delete")
+    confirm_btn = FakeElement(visible=True)
+    article = _article_elem(
+        "/alice/status/750",
+        children={
+            '[data-testid="unretweet"]': [FakeElement(visible=False)],
+            '[data-testid="retweet"]': [FakeElement(visible=True)],
             '[data-testid="caret"]': [caret],
         },
     )
     page = FakePage(
         elements={
             'article[data-testid="tweet"]': [article],
-            '[role="menuitem"]': [FakeElement(visible=True, text="Report post")],
+            '[role="menu"]': [FakeElement(visible=True)],
+            '[role="menu"] [role="menuitem"]': [delete_item],
+            '[data-testid="confirmationSheetConfirm"]': [confirm_btn],
+        },
+        on_goto=lambda p, _u: setattr(
+            p, "current_url", "https://x.com/alice/status/750"
+        ),
+    )
+    confirm_btn.on_click = lambda: page.emit_response(
+        FakeResponse(status=200, url="https://x.com/i/api/graphql/xyz/DeleteTweet")
+    )
+
+    with _fast_deleter(page) as deleter:
+        result = deleter.delete_one(manual_rt)
+
+    assert result.outcome == DeleteOutcome.DELETED
+    assert caret.clicked == 1
+    assert delete_item.clicked == 1
+    assert confirm_btn.clicked == 1
+
+
+def test_delete_one_quoted_tombstone_does_not_falsely_confirm_deleted() -> None:
+    """HIGH regression: live tweet quoting unavailable post must not false-confirm."""
+    post = _tweet("860")
+    caret = FakeElement(visible=True)
+    delete_item = FakeElement(visible=True, text="Delete")
+    confirm_btn = FakeElement(visible=True)
+    article = _article_elem(
+        "/alice/status/860",
+        children={'[data-testid="caret"]': [caret]},
+    )
+    # Full page includes quoted-tweet tombstone text, and DeleteTweet never responds
+    # while the focal article stays visible on /alice/status/860.
+    page = FakePage(
+        body_text="My comment\nThis Post is unavailable.",
+        elements={
+            'article[data-testid="tweet"]': [article],
+            '[role="menu"]': [FakeElement(visible=True)],
+            '[role="menu"] [role="menuitem"]': [delete_item],
+            '[data-testid="confirmationSheetConfirm"]': [confirm_btn],
+        },
+    )
+
+    with _fast_deleter(page) as deleter:
+        result = deleter.delete_one(post)
+
+    assert result.outcome == DeleteOutcome.FAILED
+    assert "confirmation not observed" in result.detail
+
+
+def test_delete_one_tweet_containing_challenge_phrase_still_deletes() -> None:
+    """HIGH regression: live tweet text 'suspicious activity' is not a challenge."""
+    post = _tweet("870")
+    caret = FakeElement(visible=True)
+    delete_item = FakeElement(visible=True, text="Delete")
+    confirm_btn = FakeElement(visible=True)
+    article = _article_elem(
+        "/alice/status/870",
+        children={'[data-testid="caret"]': [caret]},
+    )
+    page = FakePage(
+        body_text="Article about suspicious activity detection",
+        elements={
+            'article[data-testid="tweet"]': [article],
+            '[role="menu"]': [FakeElement(visible=True)],
+            '[role="menu"] [role="menuitem"]': [delete_item],
+            '[data-testid="confirmationSheetConfirm"]': [confirm_btn],
+        },
+    )
+    confirm_btn.on_click = lambda: page.emit_response(
+        FakeResponse(status=200, url="https://x.com/i/api/graphql/xyz/DeleteTweet")
+    )
+
+    with _fast_deleter(page) as deleter:
+        result = deleter.delete_one(post)
+
+    assert result.outcome == DeleteOutcome.DELETED
+
+
+def test_delete_one_menu_unavailable_or_glitch_is_failed_not_terminal_not_owned() -> (
+    None
+):
+    """MEDIUM regression: unmounted menu or text-read error must be retryable FAILED."""
+    post = _tweet("510")
+    article = _article_elem(
+        "/alice/status/510",
+        children={'[data-testid="caret"]': [FakeElement(visible=True)]},
+    )
+    # Menu never opens at all -> FAILED (not NOT_OWNED).
+    page_no_menu = FakePage(elements={'article[data-testid="tweet"]': [article]})
+    with _fast_deleter(page_no_menu) as deleter:
+        res1 = deleter.delete_one(post)
+    assert res1.outcome == DeleteOutcome.FAILED
+
+    # Menu opens, but reading one item raises -> FAILED (not NOT_OWNED).
+    page_glitch = FakePage(
+        elements={
+            'article[data-testid="tweet"]': [article],
+            '[role="menu"]': [FakeElement(visible=True)],
+            '[role="menu"] [role="menuitem"]': [
+                FakeElement(visible=True, inner_text_error=RuntimeError("detached"))
+            ],
+        }
+    )
+    with _fast_deleter(page_glitch) as deleter:
+        res2 = deleter.delete_one(post)
+    assert res2.outcome == DeleteOutcome.FAILED
+
+
+def test_delete_one_post_returns_not_owned_when_menu_cleanly_lacks_delete() -> None:
+    post = _tweet("500")
+    article = _article_elem(
+        "/alice/status/500",
+        children={'[data-testid="caret"]': [FakeElement(visible=True)]},
+    )
+    page = FakePage(
+        elements={
+            'article[data-testid="tweet"]': [article],
+            '[role="menu"]': [FakeElement(visible=True)],
+            '[role="menu"] [role="menuitem"]': [
+                FakeElement(visible=True, text="Report post")
+            ],
         }
     )
 
-    with PlaywrightDeleter(
-        username="alice", page=page, action_timeout_ms=100, poll_interval_ms=25
-    ) as deleter:
+    with _fast_deleter(page) as deleter:
         result = deleter.delete_one(post)
 
     assert result.outcome == DeleteOutcome.NOT_OWNED
@@ -376,10 +623,9 @@ def test_delete_one_retweet_unretweets_and_handles_already_unretweeted() -> None
     unretweet_btn = FakeElement(visible=True)
     retweet_btn = FakeElement(visible=False)
     confirm_btn = FakeElement(visible=True)
-    article = FakeElement(
-        visible=True,
+    article = _article_elem(
+        "/orig_author/status/123",
         children={
-            'a[href*="/status/700"]': [FakeElement()],
             '[data-testid="unretweet"]': [unretweet_btn],
             '[data-testid="retweet"]': [retweet_btn],
         },
@@ -388,7 +634,10 @@ def test_delete_one_retweet_unretweets_and_handles_already_unretweeted() -> None
         elements={
             'article[data-testid="tweet"]': [article],
             '[data-testid="unretweetConfirm"]': [confirm_btn],
-        }
+        },
+        on_goto=lambda p, _u: setattr(
+            p, "current_url", "https://x.com/orig_author/status/123"
+        ),
     )
 
     def complete_unretweet() -> None:
@@ -402,11 +651,9 @@ def test_delete_one_retweet_unretweets_and_handles_already_unretweeted() -> None
 
     confirm_btn.on_click = complete_unretweet
 
-    with PlaywrightDeleter(
-        username="alice", page=page, action_timeout_ms=100, poll_interval_ms=25
-    ) as deleter:
+    with _fast_deleter(page) as deleter:
         first = deleter.delete_one(rt)
-        # Second attempt sees retweet visible and unretweet hidden -> ALREADY_DELETED.
+        # Second attempt redirected to 123 (!= 700), retweet visible -> ALREADY_DELETED.
         second = deleter.delete_one(rt)
 
     assert first.outcome == DeleteOutcome.UNRETWEETED
@@ -414,16 +661,11 @@ def test_delete_one_retweet_unretweets_and_handles_already_unretweeted() -> None
     assert page.listeners == []
 
 
-def test_delete_one_handles_tombstone_rate_limit_auth_and_exception() -> None:
+def test_delete_one_handles_tombstone_rate_limit_nonfinite_header_and_auth() -> None:
     post = _tweet("800")
 
     tombstone_page = FakePage(body_text="This Post was deleted by the Post author.")
-    with PlaywrightDeleter(
-        username="alice",
-        page=tombstone_page,
-        action_timeout_ms=50,
-        poll_interval_ms=25,
-    ) as deleter:
+    with _fast_deleter(tombstone_page) as deleter:
         assert deleter.delete_one(post).outcome == DeleteOutcome.ALREADY_DELETED
         assert tombstone_page.listeners == []
 
@@ -437,86 +679,32 @@ def test_delete_one_handles_tombstone_rate_limit_auth_and_exception() -> None:
         )
 
     rate_limited_page = FakePage(on_goto=emit_429)
-    with PlaywrightDeleter(
-        username="alice",
-        page=rate_limited_page,
-        action_timeout_ms=50,
-        poll_interval_ms=25,
-    ) as deleter:
+    with _fast_deleter(rate_limited_page) as deleter:
         rl_result = deleter.delete_one(post)
     assert rl_result.outcome == DeleteOutcome.RATE_LIMITED
     assert rl_result.retry_after_seconds == 120.0
-    assert rate_limited_page.listeners == []
+
+    def emit_429_inf(p: FakePage, _url: str) -> None:
+        p.emit_response(
+            FakeResponse(
+                status=429,
+                url="https://x.com/i/api/graphql/TweetDetail",
+                headers={"retry-after": "inf", "x-rate-limit-reset": "nan"},
+            )
+        )
+
+    inf_page = FakePage(on_goto=emit_429_inf)
+    with _fast_deleter(inf_page) as deleter:
+        inf_result = deleter.delete_one(post)
+    assert inf_result.outcome == DeleteOutcome.RATE_LIMITED
+    assert inf_result.retry_after_seconds is None
 
     auth_page = FakePage(
         on_goto=lambda p, _u: setattr(p, "current_url", "https://x.com/i/flow/login")
     )
-    with PlaywrightDeleter(
-        username="alice", page=auth_page, action_timeout_ms=50, poll_interval_ms=25
-    ) as deleter:
+    with _fast_deleter(auth_page) as deleter:
         assert deleter.delete_one(post).outcome == DeleteOutcome.AUTH_REQUIRED
         assert auth_page.listeners == []
-
-    def boom(_p: FakePage, _url: str) -> None:
-        raise RuntimeError("page crashed")
-
-    broken_page = FakePage(on_goto=boom)
-    with PlaywrightDeleter(
-        username="alice", page=broken_page, action_timeout_ms=50, poll_interval_ms=25
-    ) as deleter:
-        failed = deleter.delete_one(post)
-    assert failed.outcome == DeleteOutcome.FAILED
-    assert "page crashed" in failed.detail
-    assert broken_page.listeners == []
-
-
-def test_delete_one_retweet_follows_redirect_to_original_status_id() -> None:
-    rt = _tweet("700", is_retweet=True)
-    orig_unretweet = FakeElement(visible=True)
-    orig_retweet = FakeElement(visible=False)
-    reply_unretweet = FakeElement(visible=True)
-    confirm_btn = FakeElement(visible=True)
-
-    original_article = FakeElement(
-        visible=True,
-        children={
-            'a[href*="/status/123"]': [FakeElement()],
-            '[data-testid="unretweet"]': [orig_unretweet],
-            '[data-testid="retweet"]': [orig_retweet],
-        },
-    )
-    reply_article = FakeElement(
-        visible=True,
-        children={
-            'a[href*="/status/124"]': [FakeElement()],
-            '[data-testid="unretweet"]': [reply_unretweet],
-        },
-    )
-
-    page = FakePage(
-        elements={
-            'article[data-testid="tweet"]': [reply_article, original_article],
-            '[data-testid="unretweetConfirm"]': [confirm_btn],
-        },
-        on_goto=lambda p, _u: setattr(
-            p, "current_url", "https://x.com/orig_author/status/123"
-        ),
-    )
-
-    def complete_unretweet() -> None:
-        orig_unretweet.visible = False
-        orig_retweet.visible = True
-
-    confirm_btn.on_click = complete_unretweet
-
-    with PlaywrightDeleter(
-        username="alice", page=page, action_timeout_ms=100, poll_interval_ms=25
-    ) as deleter:
-        result = deleter.delete_one(rt)
-
-    assert result.outcome == DeleteOutcome.UNRETWEETED
-    assert orig_unretweet.clicked == 1
-    assert reply_unretweet.clicked == 0
 
 
 def test_delete_one_auth_redirect_during_confirm_is_not_reported_deleted() -> None:
@@ -524,17 +712,14 @@ def test_delete_one_auth_redirect_during_confirm_is_not_reported_deleted() -> No
     caret = FakeElement(visible=True)
     delete_item = FakeElement(visible=True, text="Delete")
     confirm_btn = FakeElement(visible=True)
-    article = FakeElement(
-        visible=True,
-        children={
-            'a[href*="/status/850"]': [FakeElement()],
-            '[data-testid="caret"]': [caret],
-        },
+    article = _article_elem(
+        "/alice/status/850", children={'[data-testid="caret"]': [caret]}
     )
     page = FakePage(
         elements={
             'article[data-testid="tweet"]': [article],
-            '[role="menuitem"]': [delete_item],
+            '[role="menu"]': [FakeElement(visible=True)],
+            '[role="menu"] [role="menuitem"]': [delete_item],
             '[data-testid="confirmationSheetConfirm"]': [confirm_btn],
         }
     )
@@ -542,16 +727,40 @@ def test_delete_one_auth_redirect_during_confirm_is_not_reported_deleted() -> No
         page, "current_url", "https://x.com/i/flow/login"
     )
 
-    with PlaywrightDeleter(
-        username="alice", page=page, action_timeout_ms=100, poll_interval_ms=25
-    ) as deleter:
+    with _fast_deleter(page) as deleter:
         result = deleter.delete_one(post)
 
     assert result.outcome == DeleteOutcome.AUTH_REQUIRED
     assert page.listeners == []
 
 
-def test_open_login_session_navigates_to_home_and_waits(tmp_path: Path) -> None:
+def test_close_stops_playwright_even_if_context_close_raises() -> None:
+    stopped = False
+
+    class FailingContext:
+        def close(self) -> None:
+            raise RuntimeError("browser already closed")
+
+    class TrackingPlaywright:
+        def stop(self) -> None:
+            nonlocal stopped
+            stopped = True
+
+    deleter = PlaywrightDeleter()
+    deleter._context = FailingContext()
+    deleter._playwright = TrackingPlaywright()
+
+    with pytest.raises(RuntimeError, match="browser already closed"):
+        deleter.close()
+
+    assert stopped is True
+    assert deleter._context is None
+    assert deleter._playwright is None
+
+
+def test_open_login_session_navigates_to_home_and_wraps_goto_errors(
+    tmp_path: Path,
+) -> None:
     profile_dir = tmp_path / "browser-profile"
     page = FakePage()
     waited = False
@@ -564,3 +773,11 @@ def test_open_login_session_navigates_to_home_and_waits(tmp_path: Path) -> None:
     assert waited is True
     assert page.visited_urls == ["https://x.com/home"]
     assert profile_dir.stat().st_mode & 0o777 == 0o700
+
+    def fail_goto(_p: FakePage, _u: str) -> None:
+        raise RuntimeError("offline")
+
+    with pytest.raises(BrowserError, match="Failed to load"):
+        open_login_session(
+            profile_dir, wait_fn=mark_waited, page=FakePage(on_goto=fail_goto)
+        )

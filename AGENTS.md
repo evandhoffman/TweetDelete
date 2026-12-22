@@ -38,7 +38,7 @@ retweets older than a cutoff date through a local visible Chromium browser.
 | --- | --- |
 | `src/tweet_delete/` | Package modules: `archive.py`, `filters.py`, `state.py`, `deleter.py`, `browser.py`, `cli.py`, `logging_setup.py`, `version.py`. |
 | `tests/` | Offline unit tests mirroring package modules and scripts. |
-| `scripts/` | Version sync check (`check_version.py`), changelog extractor (`release_notes.py`), and commit-message hygiene guard (`refuse_session_ids.py`). |
+| `scripts/` | Version sync check (`check_version.py`), changelog extractor (`release_notes.py`), public-repo guard (`check_public.py`), and commit-message hygiene guard (`refuse_session_ids.py`). |
 | `docs/` | `plan.md` (phased build plan), `changelog.md` (release history), and `bumps.md` (friction log). |
 
 ## Commands
@@ -52,6 +52,7 @@ uv run --frozen ruff check .
 uv run --frozen mypy
 uv run --frozen pytest -q -rs
 uv run --frozen python scripts/check_version.py
+uv run --frozen python scripts/check_public.py
 uv run --frozen python scripts/refuse_session_ids.py --git-range HEAD
 ```
 

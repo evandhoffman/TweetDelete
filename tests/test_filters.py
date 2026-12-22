@@ -57,6 +57,7 @@ def test_parse_cutoff_older_than_days_normalizes_to_utc() -> None:
         ("2025-02-30", None),
         ("2025-01-01T00:00:00Z", None),
         (None, -1),
+        (None, 9_999_999),
     ],
 )
 def test_parse_cutoff_rejects_invalid_inputs(
@@ -69,11 +70,16 @@ def test_parse_cutoff_rejects_invalid_inputs(
 def test_load_keep_ids_combines_cli_and_file_ignoring_comments(tmp_path: Path) -> None:
     keep_file = tmp_path / "keep.txt"
     keep_file.write_text(
-        "# Favorite posts\n\n  1001  \n1002 # pinned thread\n# trailing comment\n",
+        "\ufeff# Favorite posts\n\n  1001  \n"
+        "1002 # pinned thread\n# trailing comment\n",
         encoding="utf-8",
     )
     ids = load_keep_ids(["1000", " 1002 "], keep_file)
     assert ids == frozenset({"1000", "1001", "1002"})
+
+    bom_first_id = tmp_path / "bom_id.txt"
+    bom_first_id.write_text("\ufeff2001\n2002\n", encoding="utf-8")
+    assert load_keep_ids([], bom_first_id) == frozenset({"2001", "2002"})
 
 
 def test_load_keep_ids_rejects_non_numeric_values(tmp_path: Path) -> None:

@@ -55,6 +55,8 @@ jobs:
         run: uv run --frozen python scripts/check_version.py "${RELEASE_TAG}"
       - name: extract release notes from changelog
         run: uv run --frozen python scripts/release_notes.py "${RELEASE_TAG}" --output notes.md
+      - name: check public-repo hygiene
+        run: uv run --frozen python scripts/check_public.py
       - name: check commit hygiene
         run: uv run --frozen python scripts/refuse_session_ids.py --git-range HEAD
       - name: gates

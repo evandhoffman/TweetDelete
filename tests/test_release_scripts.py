@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+import check_public
 import check_version
 import pytest
 import refuse_session_ids
@@ -255,3 +256,38 @@ def test_guard_and_tests_are_clean() -> None:
     test_text = Path(__file__).read_text(encoding="utf-8")
     assert refuse_session_ids.hits(script_text) == []
     assert refuse_session_ids.hits(test_text) == []
+
+
+@pytest.mark.parametrize(
+    ("sample", "expected_rule"),
+    [
+        ("host = " + "192." + "168.1.5", "lan-ip-192-168"),
+        ("host = " + "10." + "0.0.4", "lan-ip-10"),
+        ("host = " + "172." + "16.5.2", "lan-ip-172"),
+        ("peer = " + "100." + "64.1.2", "cgnat-ip"),
+        ("url = https://box" + ".internal/api", "private-dns"),
+        ("ssh box" + ".ts.net", "private-dns"),
+        ("dir = " + "/Users/" + "alice/repo", "home-path"),
+        ("dir = " + "/home/" + "alice/repo", "home-path"),
+        ("secret = " + "op://" + "Vault/Item/password", "op-uri"),
+        ("runs-on: [" + "self-" + "hosted, Linux]", "private-runner"),
+    ],
+)
+def test_check_public_catches_private_markers(sample: str, expected_rule: str) -> None:
+    hits = check_public.scan_text(sample)
+    assert any(rule == expected_rule for _line, rule in hits)
+
+
+def test_check_public_allows_clean_text_and_passes_on_this_repo(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    assert check_public.main(["--text", "runs-on: ubuntu-latest\n"]) == 0
+
+    dirty = tmp_path / "leak.txt"
+    dirty.write_text("ip=" + "192." + "168.10.20\n", encoding="utf-8")
+    with caplog.at_level(logging.ERROR):
+        assert check_public.main([str(dirty), "--root", str(tmp_path)]) == 1
+    assert "lan-ip-192-168" in caplog.text
+
+    # This repository itself must pass cleanly.
+    assert check_public.main([]) == 0

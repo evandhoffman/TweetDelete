@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import os
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
@@ -77,6 +78,20 @@ def test_state_store_records_upserts_and_tracks_terminal_ids(tmp_path: Path) -> 
     assert rows[0]["attempts"] == "2"
     assert rows[1]["is_retweet"] == "1"
     assert rows[4]["status"] == "failed"
+
+
+def test_state_store_enforces_0600_db_mode_in_existing_parent_dir(
+    tmp_path: Path,
+) -> None:
+    existing_parent = tmp_path / "shared-parent"
+    existing_parent.mkdir(mode=0o755)
+    os.chmod(existing_parent, 0o755)
+    db_path = existing_parent / "state.db"
+
+    with StateStore(db_path):
+        assert db_path.stat().st_mode & 0o777 == 0o600
+        # Existing parent directory permissions remain untouched.
+        assert existing_parent.stat().st_mode & 0o777 == 0o755
 
 
 def test_terminal_statuses_constant_matches_expected_set() -> None:

@@ -181,11 +181,33 @@ def run_deletion(
                     )
                     break
 
+                will_retry_tweet = (
+                    rate_limit_retries < _MAX_RATE_LIMIT_RETRIES_PER_TWEET
+                )
+                has_more_tweets = index < len(pending) - 1
+                if not will_retry_tweet and not has_more_tweets:
+                    attempted += 1
+                    rate_limited += 1
+                    break
+
+                exponent = min(consecutive_rate_limits - 1, 60)
                 exp_backoff = min(
-                    config.backoff_base_seconds * (2 ** (consecutive_rate_limits - 1)),
+                    config.backoff_base_seconds * (2**exponent),
                     config.backoff_max_seconds,
                 )
-                wait_seconds = max(result.retry_after_seconds or 0.0, exp_backoff)
+                if (
+                    result.retry_after_seconds is not None
+                    and result.retry_after_seconds > config.backoff_max_seconds
+                ):
+                    logger.warning(
+                        "Server retry-after %.1fs exceeds backoff_max %.1fs; capping",
+                        result.retry_after_seconds,
+                        config.backoff_max_seconds,
+                    )
+                wait_seconds = min(
+                    max(result.retry_after_seconds or 0.0, exp_backoff),
+                    config.backoff_max_seconds,
+                )
                 logger.warning(
                     "Rate limited on tweet %s (%d/%d); backing off %.1fs",
                     tweet.tweet_id,
@@ -197,7 +219,13 @@ def run_deletion(
                     sleep_fn(wait_seconds)
                     slept_backoff = True
 
-                if rate_limit_retries < _MAX_RATE_LIMIT_RETRIES_PER_TWEET:
+                if stop_requested is not None and stop_requested():
+                    attempted += 1
+                    rate_limited += 1
+                    stopped_reason = "interrupted"
+                    break
+
+                if will_retry_tweet:
                     rate_limit_retries += 1
                     continue
 

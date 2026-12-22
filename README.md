@@ -18,10 +18,10 @@ interpreter pinned in `.python-version`.
 export REPO=evandhoffman/TweetDelete
 git clone "https://github.com/${REPO}.git"
 cd TweetDelete
-uv sync
-uv run playwright install chromium
-uv run pre-commit install
-uv run pytest -q -rs
+uv sync --frozen
+uv run --frozen playwright install chromium
+uv run --frozen pre-commit install
+uv run --frozen pytest -q -rs
 ```
 
 ## Usage
@@ -40,13 +40,13 @@ export ARCHIVE=/path/to/twitter-archive.zip
 Count posts, replies, and retweets and check date bounds before signing in:
 
 ```bash
-uv run tweet-delete inspect "$ARCHIVE" --older-than-days 365
+uv run --frozen tweet-delete inspect "$ARCHIVE" --older-than-days 365
 ```
 
 You can also pass a fixed UTC cutoff date instead of a rolling day count:
 
 ```bash
-uv run tweet-delete inspect "$ARCHIVE" --before 2025-01-01
+uv run --frozen tweet-delete inspect "$ARCHIVE" --before 2025-01-01
 ```
 
 ### 2. Sign in to X once
@@ -57,7 +57,7 @@ yourself, complete any 2FA prompt in the browser window, and press Enter in the
 terminal to save the session:
 
 ```bash
-uv run tweet-delete login
+uv run --frozen tweet-delete login
 ```
 
 ### 3. Preview with a dry run
@@ -67,7 +67,7 @@ filters, checks saved SQLite progress, and logs a preview without opening the
 browser or deleting anything:
 
 ```bash
-uv run tweet-delete run "$ARCHIVE" --older-than-days 365
+uv run --frozen tweet-delete run "$ARCHIVE" --older-than-days 365
 ```
 
 Useful filter flags:
@@ -86,7 +86,7 @@ Useful filter flags:
 Run a 5-item batch first to verify the browser session and account match:
 
 ```bash
-uv run tweet-delete run "$ARCHIVE" --older-than-days 365 --execute --limit 5
+uv run --frozen tweet-delete run "$ARCHIVE" --older-than-days 365 --execute --limit 5
 ```
 
 Before deleting, `tweet-delete` checks the logged-in X profile handle against
@@ -101,7 +101,7 @@ pressing `Ctrl+C` or stopping on a rate limit or challenge preserves completed
 work:
 
 ```bash
-uv run tweet-delete run "$ARCHIVE" --older-than-days 365 --execute
+uv run --frozen tweet-delete run "$ARCHIVE" --older-than-days 365 --execute
 ```
 
 If X redirects to login or an account verification screen during a run,
@@ -111,13 +111,14 @@ exits cleanly when `--non-interactive` is set).
 ### 6. Check progress or export CSV
 
 ```bash
-uv run tweet-delete status
-uv run tweet-delete status --export-csv progress.csv
+uv run --frozen tweet-delete status
+uv run --frozen tweet-delete status --export-csv progress.csv
 ```
 
 ## Configuration
 
-Optional environment variables (listed in `.env.example`):
+Optional environment variables (listed in `.env.example`; pass with
+`uv run --frozen --env-file .env tweet-delete ...` or `set -a && source .env && set +a`):
 
 - `TWEET_DELETE_LOG_LEVEL`: `DEBUG`, `INFO`, `WARNING`, or `ERROR` (default `INFO`).
 - `TWEET_DELETE_STATE_DB`: default path for the SQLite progress database.
@@ -131,6 +132,7 @@ uv run --frozen ruff check .
 uv run --frozen mypy
 uv run --frozen pytest -q -rs
 uv run --frozen python scripts/check_version.py
+uv run --frozen python scripts/check_public.py
 ```
 
 ## Release

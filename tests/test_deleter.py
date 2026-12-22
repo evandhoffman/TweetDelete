@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
@@ -212,6 +214,109 @@ def test_run_deletion_stops_cleanly_when_interrupt_requested(tmp_path: Path) -> 
     assert summary.attempted == 1
     assert summary.deleted == 1
     assert summary.stopped_reason == "interrupted"
+
+
+def test_run_deletion_caps_retry_after_and_skips_trailing_sleep_on_last_item(
+    tmp_path: Path,
+) -> None:
+    tweets = [_tweet("10")]
+    deleter = ScriptedDeleter(
+        [
+            DeleteResult(
+                DeleteOutcome.RATE_LIMITED, "429 #1", retry_after_seconds=99_999.0
+            ),
+            DeleteResult(
+                DeleteOutcome.RATE_LIMITED, "429 #2", retry_after_seconds=99_999.0
+            ),
+        ]
+    )
+    sleeps: list[float] = []
+
+    with StateStore(tmp_path / "state.db") as store:
+        summary = run_deletion(
+            tweets,
+            store,
+            deleter,
+            RunConfig(
+                limit=1,
+                delay_seconds=3.0,
+                backoff_base_seconds=60.0,
+                backoff_max_seconds=300.0,
+                max_consecutive_rate_limits=5,
+            ),
+            sleep_fn=sleeps.append,
+        )
+
+    # First 429 sleeps (capped at 300s) before retrying tweet 10; second 429 exhausts
+    # retries with no next tweet in pending, so zero pointless trailing sleep occurs.
+    assert sleeps == [300.0]
+    assert summary.attempted == 1
+    assert summary.rate_limited == 1
+    assert summary.stopped_reason is None
+
+
+def test_run_deletion_interrupt_wakes_backoff_wait_promptly(tmp_path: Path) -> None:
+    tweets = [_tweet("1")]
+    stop_event = threading.Event()
+    deleter = ScriptedDeleter([DeleteResult(DeleteOutcome.RATE_LIMITED, "429")])
+
+    def interrupt_soon() -> None:
+        time.sleep(0.02)
+        stop_event.set()
+
+    def wait_sleep(seconds: float) -> None:
+        stop_event.wait(seconds)
+
+    timer = threading.Thread(target=interrupt_soon)
+    start = time.monotonic()
+    timer.start()
+    try:
+        with StateStore(tmp_path / "state.db") as store:
+            summary = run_deletion(
+                tweets,
+                store,
+                deleter,
+                RunConfig(
+                    backoff_base_seconds=60.0,
+                    backoff_max_seconds=60.0,
+                    max_consecutive_rate_limits=5,
+                ),
+                sleep_fn=wait_sleep,
+                stop_requested=stop_event.is_set,
+            )
+    finally:
+        timer.join()
+
+    elapsed = time.monotonic() - start
+    assert elapsed < 2.0
+    assert summary.stopped_reason == "interrupted"
+    assert summary.attempted == 1
+    assert summary.rate_limited == 1
+
+
+def test_run_deletion_clamps_high_backoff_exponent_without_overflow(
+    tmp_path: Path,
+) -> None:
+    tweets = [_tweet(str(i)) for i in range(1, 560)]
+    script = [DeleteResult(DeleteOutcome.RATE_LIMITED, "429")] * 1100
+    deleter = ScriptedDeleter(script)
+    sleeps: list[float] = []
+
+    with StateStore(tmp_path / "state.db") as store:
+        summary = run_deletion(
+            tweets,
+            store,
+            deleter,
+            RunConfig(
+                backoff_base_seconds=1.0,
+                backoff_max_seconds=10.0,
+                max_consecutive_rate_limits=1050,
+            ),
+            sleep_fn=sleeps.append,
+        )
+
+    assert summary.stopped_reason == "rate_limit_exceeded"
+    assert sleeps[-1] == 10.0
 
 
 def test_run_config_validates_bounds() -> None:
