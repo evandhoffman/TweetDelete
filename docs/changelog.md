@@ -9,7 +9,7 @@ as its GitHub Release notes and refuses a version with no section.
   a modern Python 3.13 `tweet-delete` CLI managed by `uv`.
 - Added X Data Archive parsing (`tweets.js`, numbered `tweets-partN.js` splits,
   legacy `tweet.js`, `tweet-headers.js`, and optional `account.js`) from `.zip`
-  files or extracted directories.
+  files, extracted directories, or standalone `.js` files.
 - Added date/age, post/retweet, keep-list, and engagement-threshold filters
   with safe dry-run previews by default.
 - Added resumable WAL-mode SQLite progress tracking and CSV export.

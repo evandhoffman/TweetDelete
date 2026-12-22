@@ -14,9 +14,9 @@ Playwright Chromium session.
 
 ## Phase 1: Core archive CLI and browser deletion
 
-- Parse X Data Archives (`.zip` or extracted folders) across `tweets.js`,
-  numbered `tweets-partN.js` splits, legacy `tweet.js`, `tweet-headers.js`, and
-  optional `account.js`.
+- Parse X Data Archives (`.zip`, extracted folders, or standalone `.js` files)
+  across `tweets.js`, numbered `tweets-partN.js` splits, legacy `tweet.js`,
+  `tweet-headers.js`, and optional `account.js`.
 - Filter items by cutoff date (`--before` or `--older-than-days`), post/retweet
   type, keep lists, and like/retweet thresholds.
 - Track per-item deletion outcomes in WAL-mode SQLite with resume and CSV

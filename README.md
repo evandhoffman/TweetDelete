@@ -26,10 +26,13 @@ uv run pytest -q -rs
 
 ## Usage
 
-Point `ARCHIVE` at your downloaded `.zip` archive or extracted archive folder:
+Point `ARCHIVE` at your downloaded `.zip` archive, extracted archive folder, or
+standalone `tweets.js` file:
 
 ```bash
 export ARCHIVE=/path/to/twitter-archive.zip
+# Or point directly at a standalone tweets.js file:
+# export ARCHIVE=/path/to/tweets.js
 ```
 
 ### 1. Inspect the archive
