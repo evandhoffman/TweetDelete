@@ -1,4 +1,25 @@
-config.json
-__pycache__
-__pycache__/*
-__pycache__/**
+.env
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+.DS_Store
+
+# Runtime data, X archives, SQLite state, and browser sessions; never commit.
+data/
+*.db
+*.db-wal
+*.db-shm
+browser-profile/
+*.zip
+
+# Agent worktrees and scratch state
+.claude/worktrees/
+.superpowers/

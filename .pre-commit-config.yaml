@@ -1,0 +1,57 @@
+# Local mirror of CI. Install once per clone: uv run pre-commit install
+# `install` wires both pre-commit and commit-msg hooks.
+default_install_hook_types: [pre-commit, commit-msg]
+default_stages: [pre-commit]
+repos:
+  - repo: local
+    hooks:
+      # Baseline D6: no session URL, ID, or trailer in a commit message.
+      # `language: python`, not `system`: a bare `git commit` then runs
+      # even when PATH lacks uv. The script uses the stdlib only.
+      - id: refuse-session-ids
+        name: no agent session URL, ID, or trailer in the commit message
+        entry: python scripts/refuse_session_ids.py
+        language: python
+        stages: [commit-msg]
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-added-large-files
+      - id: check-merge-conflict
+      - id: check-yaml
+        args: [--unsafe]
+      - id: check-toml
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+      - id: detect-private-key
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
+  # ruff, mypy, and check-version run through `uv run --frozen`, so the hooks
+  # use the project's own versions and never mutate uv.lock.
+  - repo: local
+    hooks:
+      - id: ruff-format
+        name: ruff format
+        entry: uv run --frozen ruff format --force-exclude
+        language: system
+        types: [python]
+      - id: ruff-check
+        name: ruff check
+        entry: uv run --frozen ruff check --fix --force-exclude
+        language: system
+        types: [python]
+      - id: mypy
+        name: mypy
+        entry: uv run --frozen mypy
+        language: system
+        # --strict must see the whole package, not only the staged files.
+        pass_filenames: false
+        types: [python]
+      - id: check-version
+        name: check version declarations match
+        entry: uv run --frozen python scripts/check_version.py
+        language: system
+        pass_filenames: false
+        files: ^(pyproject\.toml|src/tweet_delete/__init__\.py)$
