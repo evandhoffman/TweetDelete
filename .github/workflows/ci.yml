@@ -1,0 +1,69 @@
+name: ci
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' && github.ref != 'refs/heads/main' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          cache-local-path: ${{ runner.temp }}/uv-${{ github.run_id }}-${{ github.run_attempt }}
+      - run: uv sync --frozen
+      # Collect both statuses so one run reports formatting and lint problems together.
+      - name: ruff
+        run: |
+          status=0
+          uv run --frozen ruff format --check . || status=$?
+          uv run --frozen ruff check . || status=$?
+          exit "$status"
+      - name: mypy
+        run: uv run --frozen mypy
+      - name: pytest (fail on skipped tests)
+        run: |
+          set +e
+          out=$(uv run --frozen pytest -q -rs -m 'not integration and not slow' 2>&1)
+          status=$?
+          set -e
+          echo "$out"
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+          if echo "$out" | grep -q SKIPPED; then
+            echo "unexpected skip"
+            exit 1
+          fi
+      - name: check version sync
+        run: uv run --frozen python scripts/check_version.py
+      - name: check public-repo hygiene
+        run: uv run --frozen python scripts/check_public.py
+      - name: check commit hygiene
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            uv run --frozen python scripts/refuse_session_ids.py --git-range "${PR_BASE}..${PR_HEAD}"
+            uv run --frozen python scripts/refuse_session_ids.py --text="${PR_TITLE}
+          ${PR_BODY}"
+          else
+            uv run --frozen python scripts/refuse_session_ids.py --git-range HEAD
+          fi

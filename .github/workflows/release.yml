@@ -1,0 +1,102 @@
+name: release
+
+# Cut a release with `git tag -a vX.Y.Z -m vX.Y.Z && git push --tags`.
+# Release notes come from docs/changelog.md, never from the tag message.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Validate and build without publishing a GitHub Release"
+        type: boolean
+        default: true
+      tag:
+        description: "Optional tag to validate in dry-run mode (defaults to current pyproject version)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          cache-local-path: ${{ runner.temp }}/uv-${{ github.run_id }}-${{ github.run_attempt }}
+      - run: uv sync --frozen
+      - name: resolve release settings
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            echo "RELEASE_TAG=${GITHUB_REF_NAME}" >> "$GITHUB_ENV"
+            echo "DRY_RUN=false" >> "$GITHUB_ENV"
+          else
+            echo "DRY_RUN=${INPUT_DRY_RUN}" >> "$GITHUB_ENV"
+            if [ -n "$INPUT_TAG" ]; then
+              echo "RELEASE_TAG=${INPUT_TAG}" >> "$GITHUB_ENV"
+            else
+              ver=$(uv run --frozen python -c 'import pathlib, sys, tomllib; sys.stdout.write(tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"])')
+              echo "RELEASE_TAG=v${ver}" >> "$GITHUB_ENV"
+            fi
+          fi
+      - name: verify version matches tag
+        run: uv run --frozen python scripts/check_version.py "${RELEASE_TAG}"
+      - name: extract release notes from changelog
+        run: uv run --frozen python scripts/release_notes.py "${RELEASE_TAG}" --output notes.md
+      - name: check public-repo hygiene
+        run: uv run --frozen python scripts/check_public.py
+      - name: check commit hygiene
+        run: uv run --frozen python scripts/refuse_session_ids.py --git-range HEAD
+      - name: gates
+        run: |
+          status=0
+          uv run --frozen ruff format --check . || status=$?
+          uv run --frozen ruff check . || status=$?
+          exit "$status"
+      - name: mypy
+        run: uv run --frozen mypy
+      - name: pytest (fail on skipped tests)
+        run: |
+          set +e
+          out=$(uv run --frozen pytest -q -rs -m 'not integration and not slow' 2>&1)
+          status=$?
+          set -e
+          echo "$out"
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+          if echo "$out" | grep -q SKIPPED; then
+            echo "unexpected skip"
+            exit 1
+          fi
+      - name: verify tag is on default branch
+        if: env.DRY_RUN != 'true'
+        run: |
+          if git rev-parse --verify origin/master >/dev/null 2>&1; then
+            default_ref="origin/master"
+          else
+            default_ref="origin/main"
+          fi
+          git merge-base --is-ancestor HEAD "$default_ref"
+      - name: build wheel and sdist
+        run: uv build
+      - name: publish GitHub Release
+        if: env.DRY_RUN != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${RELEASE_TAG}" dist/* --title "${RELEASE_TAG}" --notes-file notes.md
+      - name: dry-run summary
+        if: env.DRY_RUN == 'true'
+        run: echo "Dry run succeeded for ${RELEASE_TAG}; skipped GitHub Release creation."

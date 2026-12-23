@@ -1,0 +1,52 @@
+[project]
+name = "tweet-delete"
+version = "0.1.0"
+description = "Delete old X posts, replies, and retweets from an X Data Archive using a local browser."
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "playwright>=1.50",
+]
+
+[project.scripts]
+tweet-delete = "tweet_delete.cli:main"
+
+[dependency-groups]
+dev = [
+    "mypy>=1.14",
+    "pre-commit>=4.0",
+    "pytest>=8.3",
+    "ruff>=0.9",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tweet_delete"]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 88
+src = ["src", "tests"]
+extend-exclude = ["*.md"]
+force-exclude = true
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "UP", "B", "SIM", "RUF"]
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+files = ["src", "tests", "scripts"]
+mypy_path = "scripts"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["scripts"]
+markers = [
+    "integration: requires a live browser session or external service",
+    "slow: large-fixture runs; not part of the default suite",
+]
+addopts = "-m 'not slow'"
