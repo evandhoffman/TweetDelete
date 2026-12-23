@@ -444,12 +444,16 @@ class PlaywrightDeleter:
             if self._context is not None:
                 try:
                     self._context.close()
+                except Exception as exc:
+                    logger.debug("Ignoring browser context close error: %s", exc)
                 finally:
                     self._context = None
         finally:
             if self._playwright is not None:
                 try:
                     self._playwright.stop()
+                except Exception as exc:
+                    logger.debug("Ignoring Playwright stop error: %s", exc)
                 finally:
                     self._playwright = None
             if self._injected_page is None:

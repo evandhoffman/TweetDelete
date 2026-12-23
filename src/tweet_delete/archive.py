@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import os
 import re
+import tempfile
 import zipfile
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
@@ -50,6 +53,7 @@ class ArchiveData:
     username: str | None
     source_files: tuple[str, ...]
     headers_only: bool = False
+    raw_entries: Mapping[str, dict[str, object]] = field(default_factory=dict)
 
 
 def _parse_js_array(raw_text: str, source: str) -> list[object]:
@@ -240,6 +244,13 @@ def _is_headers_only_sources(tweet_files: list[str]) -> bool:
     )
 
 
+def _normalize_raw_entry(entry: dict[object, object]) -> dict[str, object]:
+    normalized = {str(key): value for key, value in entry.items()}
+    if isinstance(normalized.get("tweet"), dict):
+        return normalized
+    return {"tweet": normalized}
+
+
 def _build_archive_data(
     tweet_files: list[str],
     read_text: Callable[[str], str],
@@ -247,6 +258,7 @@ def _build_archive_data(
     username: str | None,
 ) -> ArchiveData:
     seen: dict[str, ArchiveTweet] = {}
+    raw_entries: dict[str, dict[str, object]] = {}
     duplicate_count = 0
     for source in tweet_files:
         entries = _parse_js_array(read_text(source), source)
@@ -256,6 +268,8 @@ def _build_archive_data(
                 duplicate_count += 1
                 continue
             seen[tweet.tweet_id] = tweet
+            if isinstance(entry, dict):
+                raw_entries[tweet.tweet_id] = _normalize_raw_entry(entry)
 
     if duplicate_count:
         logger.debug("Dropped %d duplicate tweet entries", duplicate_count)
@@ -271,7 +285,67 @@ def _build_archive_data(
         username=username,
         source_files=tuple(tweet_files),
         headers_only=_is_headers_only_sources(tweet_files),
+        raw_entries=raw_entries,
     )
+
+
+def export_tweets_js(
+    tweets: Sequence[ArchiveTweet],
+    raw_entries: Mapping[str, dict[str, object]],
+    output_path: Path,
+    *,
+    headers_only: bool = False,
+) -> int:
+    """Write selected tweets as a valid X archive `tweets.js` file atomically."""
+    payload: list[dict[str, object]] = []
+    for tweet in tweets:
+        raw = raw_entries.get(tweet.tweet_id)
+        if raw is not None:
+            payload.append(raw)
+        else:
+            payload.append(
+                {
+                    "tweet": {
+                        "id_str": tweet.tweet_id,
+                        "created_at": tweet.created_at.astimezone(UTC).strftime(
+                            _CREATED_AT_FORMAT
+                        ),
+                        "full_text": tweet.full_text,
+                    }
+                }
+            )
+
+    prefix = (
+        "window.YTD.tweet_headers.part0 = "
+        if headers_only
+        else "window.YTD.tweets.part0 = "
+    )
+    serialized = json.dumps(payload, ensure_ascii=False, indent=2)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=output_path.parent,
+            prefix=f".{output_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(prefix)
+            handle.write(serialized)
+            handle.write("\n")
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, output_path)
+    except BaseException:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+        raise
+
+    return len(payload)
 
 
 def _load_from_reader(

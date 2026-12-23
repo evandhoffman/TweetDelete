@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -734,12 +735,14 @@ def test_delete_one_auth_redirect_during_confirm_is_not_reported_deleted() -> No
     assert page.listeners == []
 
 
-def test_close_stops_playwright_even_if_context_close_raises() -> None:
+def test_close_suppresses_already_closed_context_and_stops_playwright(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     stopped = False
 
-    class FailingContext:
+    class AlreadyClosedContext:
         def close(self) -> None:
-            raise RuntimeError("browser already closed")
+            raise RuntimeError("Target page, context or browser has been closed")
 
     class TrackingPlaywright:
         def stop(self) -> None:
@@ -747,15 +750,34 @@ def test_close_stops_playwright_even_if_context_close_raises() -> None:
             stopped = True
 
     deleter = PlaywrightDeleter()
-    deleter._context = FailingContext()
+    deleter._context = AlreadyClosedContext()
     deleter._playwright = TrackingPlaywright()
 
-    with pytest.raises(RuntimeError, match="browser already closed"):
+    with caplog.at_level(logging.DEBUG):
         deleter.close()
 
     assert stopped is True
     assert deleter._context is None
     assert deleter._playwright is None
+    assert deleter._page is None
+    assert "Target page, context or browser has been closed" in caplog.text
+
+
+def test_close_suppresses_playwright_stop_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class FailingPlaywright:
+        def stop(self) -> None:
+            raise RuntimeError("driver already stopped")
+
+    deleter = PlaywrightDeleter()
+    deleter._playwright = FailingPlaywright()
+
+    with caplog.at_level(logging.DEBUG):
+        deleter.close()
+
+    assert deleter._playwright is None
+    assert "driver already stopped" in caplog.text
 
 
 def test_open_login_session_navigates_to_home_and_wraps_goto_errors(

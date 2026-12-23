@@ -16,7 +16,7 @@ from types import TracebackType
 import pytest
 
 from tweet_delete import __version__
-from tweet_delete.archive import ArchiveTweet
+from tweet_delete.archive import ArchiveTweet, load_archive
 from tweet_delete.browser import BrowserError, PlaywrightDeleter
 from tweet_delete.cli import main
 from tweet_delete.deleter import DeleteOutcome, DeleteResult
@@ -421,4 +421,199 @@ def test_status_handles_missing_db(
             ]
         )
         == 1
+    )
+
+
+def test_export_filters_slices_with_limit_offset_and_state_db(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    tweets_js = tmp_path / "tweets.js"
+    entries = [
+        {
+            "tweet": {
+                "id_str": "1001",
+                "created_at": "Wed Jan 15 12:00:00 +0000 2020",
+                "full_text": "first old post",
+                "favorite_count": "1",
+                "retweet_count": "0",
+            }
+        },
+        {
+            "tweet": {
+                "id_str": "1002",
+                "created_at": "Thu Feb 20 12:00:00 +0000 2020",
+                "full_text": "RT @bob: second old retweet",
+                "favorite_count": "0",
+                "retweet_count": "3",
+            }
+        },
+        {
+            "tweet": {
+                "id_str": "1003",
+                "created_at": "Fri Mar 25 12:00:00 +0000 2020",
+                "full_text": "third old post",
+                "favorite_count": "0",
+                "retweet_count": "0",
+            }
+        },
+        {
+            "tweet": {
+                "id_str": "1004",
+                "created_at": "Fri Nov 01 12:00:00 +0000 2026",
+                "full_text": "new post",
+                "favorite_count": "0",
+                "retweet_count": "0",
+            }
+        },
+    ]
+    tweets_js.write_text(
+        f"window.YTD.tweets.part0 = {json.dumps(entries)}", encoding="utf-8"
+    )
+
+    # Export with --before, --offset 1, --limit 1, and non-existent --state-db:
+    # must NOT create the missing DB and must export only tweet 1002.
+    out_slice = tmp_path / "exports" / "slice.js"
+    absent_db = tmp_path / "absent.db"
+    with caplog.at_level(logging.INFO):
+        rc = main(
+            [
+                "export",
+                str(tweets_js),
+                "--before",
+                "2025-01-01",
+                "--offset",
+                "1",
+                "--limit",
+                "1",
+                "--state-db",
+                str(absent_db),
+                "--output",
+                str(out_slice),
+            ]
+        )
+    assert rc == 0
+    assert not absent_db.exists()
+    assert "Exported 1 tweets (0 posts, 0 replies, 1 retweets)" in caplog.text
+    assert "Exported date range (UTC):" in caplog.text
+    assert [t.tweet_id for t in load_archive(out_slice).tweets] == ["1002"]
+
+    # Export with --older-than-days and an existing --state-db containing 1001 terminal:
+    # skips 1001 cleanly and exports 1002 and 1003.
+    real_db = tmp_path / "state.db"
+    loaded_src = load_archive(tweets_js)
+    with StateStore(real_db) as store:
+        store.record(loaded_src.tweets[0], AttemptStatus.DELETED, "already done")
+
+    out_remaining = tmp_path / "exports" / "remaining.js"
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        rc2 = main(
+            [
+                "export",
+                str(tweets_js),
+                "--older-than-days",
+                "365",
+                "--state-db",
+                str(real_db),
+                "--output",
+                str(out_remaining),
+            ]
+        )
+    assert rc2 == 0
+    assert "1 already done, 2 pending" in caplog.text
+    assert [t.tweet_id for t in load_archive(out_remaining).tweets] == ["1002", "1003"]
+
+
+def test_export_validation_refuses_overwrite_and_invalid_bounds(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    archive_dir = _write_sample_archive(tmp_path)
+    tweets_js = archive_dir / "data" / "tweets.js"
+    original_content = tweets_js.read_text(encoding="utf-8")
+
+    # Refuse overwriting the input archive file in place.
+    with caplog.at_level(logging.ERROR):
+        rc_same = main(
+            [
+                "export",
+                str(tweets_js),
+                "--before",
+                "2025-01-01",
+                "--output",
+                str(tweets_js),
+            ]
+        )
+    assert rc_same == 2
+    assert "Refusing to overwrite input archive" in caplog.text
+    assert tweets_js.read_text(encoding="utf-8") == original_content
+
+    # Also refuse overwriting a source tweets.js inside an input directory.
+    assert (
+        main(
+            [
+                "export",
+                str(archive_dir),
+                "--before",
+                "2025-01-01",
+                "--output",
+                str(tweets_js),
+            ]
+        )
+        == 2
+    )
+    assert tweets_js.read_text(encoding="utf-8") == original_content
+
+    out_path = tmp_path / "out.js"
+    assert (
+        main(
+            [
+                "export",
+                str(tweets_js),
+                "--before",
+                "2025-01-01",
+                "--offset",
+                "-1",
+                "--output",
+                str(out_path),
+            ]
+        )
+        == 2
+    )
+    assert (
+        main(
+            [
+                "export",
+                str(tweets_js),
+                "--before",
+                "2025-01-01",
+                "--limit",
+                "0",
+                "--output",
+                str(out_path),
+            ]
+        )
+        == 2
+    )
+    assert not out_path.exists()
+
+    # Headers-only guard applies to export too.
+    headers_js = tmp_path / "tweet-headers.js"
+    headers_js.write_text(
+        'window.YTD.tweet_headers.part0 = [{"tweet": '
+        '{"tweet_id": "1001", "created_at": "Wed Jan 15 12:00:00 +0000 2020"}}]',
+        encoding="utf-8",
+    )
+    assert (
+        main(
+            [
+                "export",
+                str(headers_js),
+                "--before",
+                "2025-01-01",
+                "--no-retweets",
+                "--output",
+                str(out_path),
+            ]
+        )
+        == 2
     )

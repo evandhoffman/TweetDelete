@@ -12,9 +12,13 @@ as its GitHub Release notes and refuses a version with no section.
   files, extracted directories, or standalone `.js` files.
 - Added date/age, post/retweet, keep-list, and engagement-threshold filters
   with safe dry-run previews by default.
+- Added `tweet-delete export` to write filtered, chunked (`--limit`,
+  `--offset`), `0o600` `tweets.js` files preserving raw archive entries for
+  external browser workflows such as TweetXer in Firefox.
 - Added resumable WAL-mode SQLite progress tracking and CSV export.
 - Added visible Playwright Chromium deletion and unretweeting with
   account-match verification, rate-limit backoff, manual pause on login or
-  account challenges, and clean `SIGINT` shutdown.
+  account challenges, clean shutdown when Chromium is closed manually, and
+  clean `SIGINT` handling.
 - Added `ruff`, `mypy --strict`, `pytest`, pre-commit hooks, and GitHub Actions
   CI and release workflows.

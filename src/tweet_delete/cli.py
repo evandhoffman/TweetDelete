@@ -15,7 +15,13 @@ from pathlib import Path
 from types import FrameType
 
 from tweet_delete import logging_setup
-from tweet_delete.archive import ArchiveData, ArchiveError, ArchiveTweet, load_archive
+from tweet_delete.archive import (
+    ArchiveData,
+    ArchiveError,
+    ArchiveTweet,
+    export_tweets_js,
+    load_archive,
+)
 from tweet_delete.browser import (
     DEFAULT_PROFILE_DIR,
     BrowserError,
@@ -129,6 +135,41 @@ def _build_parser() -> argparse.ArgumentParser:
         help="path to X archive .zip, extracted directory, or tweets.js file",
     )
     _add_filter_arguments(inspect_cmd, required=False)
+
+    export_cmd = commands.add_parser(
+        "export",
+        help="export filtered tweets as a valid tweets.js file (for TweetXer/etc.)",
+    )
+    export_cmd.add_argument(
+        "archive",
+        type=Path,
+        help="path to X archive .zip, extracted directory, or tweets.js file",
+    )
+    _add_filter_arguments(export_cmd, required=True)
+    export_cmd.add_argument(
+        "--output",
+        type=Path,
+        required=True,
+        help="destination path for the filtered tweets.js output",
+    )
+    export_cmd.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="maximum number of matching tweets to export (must be >= 1)",
+    )
+    export_cmd.add_argument(
+        "--offset",
+        type=int,
+        default=0,
+        help="number of matching pending tweets to skip before exporting (default: 0)",
+    )
+    export_cmd.add_argument(
+        "--state-db",
+        type=Path,
+        default=None,
+        help="optional SQLite progress DB; skips terminal IDs when the file exists",
+    )
 
     login_cmd = commands.add_parser(
         "login",
@@ -361,6 +402,86 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             )
             logger.info("Skipped: %s", details)
 
+    return 0
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    if args.offset < 0:
+        logger.error("--offset must be a non-negative integer, got %d", args.offset)
+        return 2
+    if args.limit is not None and args.limit < 1:
+        logger.error("--limit must be at least 1, got %d", args.limit)
+        return 2
+
+    archive_path = args.archive.expanduser()
+    output_path = args.output.expanduser()
+    if output_path.resolve() == archive_path.resolve():
+        logger.error(
+            "Refusing to overwrite input archive %s in place; pass a different "
+            "--output path.",
+            archive_path,
+        )
+        return 2
+
+    archive = load_archive(archive_path)
+    if archive_path.is_dir() and any(
+        (archive_path / src).resolve() == output_path.resolve()
+        for src in archive.source_files
+    ):
+        logger.error(
+            "Refusing to overwrite input archive file %s in place; pass a "
+            "different --output path.",
+            output_path,
+        )
+        return 2
+    if not _validate_headers_only(archive, args):
+        return 2
+
+    config, filtered = _build_filter_result(archive, args)
+
+    done_ids: set[str] = set()
+    if args.state_db is not None:
+        state_db = args.state_db.expanduser()
+        if state_db.exists():
+            with StateStore(state_db) as existing_store:
+                done_ids = existing_store.terminal_ids()
+
+    pending = [t for t in filtered.selected if t.tweet_id not in done_ids]
+    skipped_done = len(filtered.selected) - len(pending)
+    end = None if args.limit is None else args.offset + args.limit
+    batch = pending[args.offset : end]
+
+    exported = export_tweets_js(
+        batch,
+        archive.raw_entries,
+        output_path,
+        headers_only=archive.headers_only,
+    )
+    posts, replies, retweets = _count_kinds(batch)
+
+    logger.info(
+        "Filtered %d/%d tweets (cutoff %s; %d already done, %d pending, offset=%d)",
+        len(filtered.selected),
+        filtered.total,
+        config.before.isoformat(),
+        skipped_done,
+        len(pending),
+        args.offset,
+    )
+    logger.info(
+        "Exported %d tweets (%d posts, %d replies, %d retweets) to %s",
+        exported,
+        posts,
+        replies,
+        retweets,
+        output_path,
+    )
+    if batch:
+        logger.info(
+            "Exported date range (UTC): %s -> %s",
+            batch[0].created_at.isoformat(),
+            batch[-1].created_at.isoformat(),
+        )
     return 0
 
 
@@ -620,6 +741,8 @@ def main(
     try:
         if args.command == "inspect":
             return _cmd_inspect(args)
+        if args.command == "export":
+            return _cmd_export(args)
         if args.command == "login":
             return _cmd_login(args, login_fn=login_fn)
         if args.command == "run":

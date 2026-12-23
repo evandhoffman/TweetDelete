@@ -9,7 +9,12 @@ from pathlib import Path
 
 import pytest
 
-from tweet_delete.archive import ArchiveError, load_archive
+from tweet_delete.archive import (
+    ArchiveError,
+    ArchiveTweet,
+    export_tweets_js,
+    load_archive,
+)
 
 
 def _tweet_js(var_name: str, items: list[dict[str, object]]) -> str:
@@ -329,3 +334,112 @@ def test_load_archive_errors_on_missing_bad_zip_or_malformed_js(
     )
     with pytest.raises(ArchiveError, match="invalid created_at"):
         load_archive(bad_date)
+
+
+def test_export_tweets_js_preserves_raw_fields_round_trips_and_sets_0600(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "tweets.js"
+    original_entries: list[dict[str, object]] = [
+        {
+            "tweet": {
+                "id_str": "200",
+                "created_at": "Tue Jun 15 14:30:00 +0000 2021",
+                "full_text": "hello café 🚀",
+                "favorite_count": "4",
+                "retweet_count": "2",
+                "entities": {"hashtags": [{"text": "python"}]},
+                "lang": "en",
+            }
+        },
+        # Unwrapped entry without outer "tweet" key should be wrapped cleanly.
+        {
+            "id_str": "100",
+            "created_at": "Mon Jan 01 05:00:00 +0000 2020",
+            "full_text": "unwrapped original",
+            "source": "web",
+        },
+    ]
+    source.write_text(_tweet_js("tweets.part0", original_entries), encoding="utf-8")
+    loaded = load_archive(source)
+
+    # Also test synthesized fallback for a tweet missing from raw_entries.
+    synthetic = ArchiveTweet(
+        tweet_id="300",
+        created_at=datetime(2022, 7, 1, 9, 0, 0, tzinfo=UTC),
+        full_text="synthesized post",
+        is_retweet=False,
+        is_reply=False,
+        favorite_count=0,
+        retweet_count=0,
+    )
+    out_file = tmp_path / "nested" / "filtered-tweets.js"
+    count = export_tweets_js(
+        [*loaded.tweets, synthetic],
+        loaded.raw_entries,
+        out_file,
+    )
+    assert count == 3
+    assert out_file.stat().st_mode & 0o777 == 0o600
+
+    raw_output = out_file.read_text(encoding="utf-8")
+    assert raw_output.startswith("window.YTD.tweets.part0 = [")
+    parsed_json = json.loads(raw_output.removeprefix("window.YTD.tweets.part0 = "))
+    assert parsed_json[0] == {
+        "tweet": {
+            "id_str": "100",
+            "created_at": "Mon Jan 01 05:00:00 +0000 2020",
+            "full_text": "unwrapped original",
+            "source": "web",
+        }
+    }
+    assert parsed_json[1] == original_entries[0]
+    assert parsed_json[2] == {
+        "tweet": {
+            "id_str": "300",
+            "created_at": "Fri Jul 01 09:00:00 +0000 2022",
+            "full_text": "synthesized post",
+        }
+    }
+
+    reloaded = load_archive(out_file)
+    assert [t.tweet_id for t in reloaded.tweets] == ["100", "200", "300"]
+    assert reloaded.tweets[1].full_text == "hello café 🚀"
+    assert reloaded.raw_entries["200"] == original_entries[0]
+
+
+def test_export_tweets_js_uses_tweet_headers_prefix_when_headers_only(
+    tmp_path: Path,
+) -> None:
+    headers_src = tmp_path / "tweet-headers.js"
+    headers_src.write_text(
+        _tweet_js(
+            "tweet_headers.part0",
+            [
+                {
+                    "tweet": {
+                        "tweet_id": "9001",
+                        "user_id": "1",
+                        "created_at": "Sat Dec 31 23:59:59 +0000 2022",
+                    }
+                }
+            ],
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_archive(headers_src)
+    assert loaded.headers_only is True
+
+    out_file = tmp_path / "out-headers.js"
+    exported = export_tweets_js(
+        loaded.tweets,
+        loaded.raw_entries,
+        out_file,
+        headers_only=loaded.headers_only,
+    )
+    assert exported == 1
+    assert out_file.read_text(encoding="utf-8").startswith(
+        "window.YTD.tweet_headers.part0 = ["
+    )
+    reloaded = load_archive(out_file)
+    assert [t.tweet_id for t in reloaded.tweets] == ["9001"]

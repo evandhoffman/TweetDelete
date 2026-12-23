@@ -49,7 +49,42 @@ You can also pass a fixed UTC cutoff date instead of a rolling day count:
 uv run --frozen tweet-delete inspect "$ARCHIVE" --before 2025-01-01
 ```
 
-### 2. Sign in to X once
+### 2. Option A: Export a filtered `tweets.js` for Firefox + TweetXer ($0)
+
+X often blocks login in Playwright's automated Chromium binary. When you are
+already signed in to `x.com` in your regular browser (such as Firefox), export
+a filtered `tweets.js` and feed it to TweetXer in that browser session.
+
+Start with a 5-tweet smoke-test file:
+
+```bash
+export OUT_DIR=./filtered-exports
+uv run --frozen tweet-delete export "$ARCHIVE" \
+  --older-than-days 365 \
+  --limit 5 \
+  --output "$OUT_DIR/tweets-smoke.js"
+```
+
+Open `x.com` in Firefox, run TweetXer, load `$OUT_DIR/tweets-smoke.js`, and
+confirm those 5 items delete cleanly.
+
+Then export the full filtered batch (or split into chunks with `--offset` and
+`--limit`):
+
+```bash
+uv run --frozen tweet-delete export "$ARCHIVE" \
+  --older-than-days 365 \
+  --output "$OUT_DIR/tweets-filtered.js"
+```
+
+`export` supports every filter flag (`--before`, `--older-than-days`,
+`--no-posts`, `--no-retweets`, `--keep-id`, `--keep-file`,
+`--min-likes-to-keep`, `--min-retweets-to-keep`), `--limit`, `--offset`, and an
+optional `--state-db` to skip IDs already marked terminal in SQLite.
+
+### 3. Option B: Delete directly with Playwright Chromium
+
+#### Sign in to X once
 
 Open a visible Chromium window backed by a persistent local profile
 (`~/.local/share/tweet-delete/browser-profile` by default). Sign in to `x.com`
@@ -60,7 +95,7 @@ terminal to save the session:
 uv run --frozen tweet-delete login
 ```
 
-### 3. Preview with a dry run
+#### Preview with a dry run
 
 `run` operates in dry-run mode by default. It loads the archive, applies your
 filters, checks saved SQLite progress, and logs a preview without opening the
@@ -70,7 +105,7 @@ browser or deleting anything:
 uv run --frozen tweet-delete run "$ARCHIVE" --older-than-days 365
 ```
 
-Useful filter flags:
+Useful filter flags (shared by `inspect`, `export`, and `run`):
 
 - `--before YYYY-MM-DD`: select items strictly older than `YYYY-MM-DDT00:00:00Z`.
 - `--older-than-days N`: select items older than `N` days from the current UTC time.
@@ -81,7 +116,7 @@ Useful filter flags:
 - `--min-likes-to-keep N`: keep items with at least `N` likes.
 - `--min-retweets-to-keep N`: keep items with at least `N` retweets.
 
-### 4. Test on a small batch
+#### Test on a small batch
 
 Run a 5-item batch first to verify the browser session and account match:
 
@@ -93,7 +128,7 @@ Before deleting, `tweet-delete` checks the logged-in X profile handle against
 the username in `account.js` and stops if they do not match (pass
 `--skip-account-check` to override).
 
-### 5. Run the full deletion
+#### Run the full deletion
 
 Resume safely across multiple runs. Progress saves to SQLite
 (`~/.local/share/tweet-delete/state.db` by default) after every item, so
@@ -108,7 +143,7 @@ If X redirects to login or an account verification screen during a run,
 `tweet-delete` pauses so you can resolve it manually in the browser window (or
 exits cleanly when `--non-interactive` is set).
 
-### 6. Check progress or export CSV
+### 4. Check progress or export CSV
 
 ```bash
 uv run --frozen tweet-delete status
